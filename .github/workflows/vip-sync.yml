@@ -149,24 +149,35 @@ jobs:
             echo "committed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Values from expressions (inputs, commit text, step outputs, secrets) reach the
+      # scripts below only through env:, never as ${{ }} inside run:. GitHub substitutes
+      # ${{ }} into the script text before the shell parses it, so any value containing
+      # quotes, $( ) or backticks would run as code on a runner that holds the deploy key.
       - name: Setup SSH deploy key
+        env:
+          VIP_DEPLOY_KEY: ${{ secrets.VIP_DEPLOY_TOKEN }}
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.VIP_DEPLOY_TOKEN }}" > ~/.ssh/deploy_key
+          printf '%s\n' "$VIP_DEPLOY_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan github.com >> ~/.ssh/known_hosts
 
       - name: Add VIP remote
-        run: git remote add vip "git@github.com:${{ inputs.target_repo }}.git"
+        env:
+          TARGET_REPO: ${{ inputs.target_repo }}
+        run: git remote add vip "git@github.com:${TARGET_REPO}.git"
 
       - name: Fetch VIP branch
         env:
           GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
-        run: git fetch vip ${{ inputs.target_branch }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: git fetch vip "$TARGET_BRANCH"
 
       - name: Check for VIP divergence
         id: divergence_check
         if: inputs.check_vip_divergence
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
           # Find commits on the VIP branch that aren't in our local HEAD.
           # EXCEPT: commits authored by github-actions[bot] with message
@@ -180,7 +191,7 @@ jobs:
           #
           # Real VIP-side hotfixes from VIP staff have different authors
           # and messages, so they still surface here and still block.
-          AHEAD=$(git log HEAD..vip/${{ inputs.target_branch }} \
+          AHEAD=$(git log "HEAD..vip/${TARGET_BRANCH}" \
                     --format='%h %an: %s' \
                   | grep -v '^[a-f0-9]\+ github-actions\[bot\]: ci: build deploy artifacts' \
                   || true)
@@ -188,16 +199,22 @@ jobs:
             echo "::error::VIP has commits not present in this branch:"
             echo "$AHEAD"
             echo "::error::Merge the reverse sync PR before pushing to VIP."
-            echo "ahead_commits<<EOF" >> $GITHUB_OUTPUT
-            echo "$AHEAD" >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
+            # Random delimiter: a commit subject equal to a fixed "EOF" would end the
+            # value early and let the next lines set other step outputs.
+            DELIM="ahead_$(openssl rand -hex 16)"
+            {
+              echo "ahead_commits<<${DELIM}"
+              echo "$AHEAD"
+              echo "${DELIM}"
+            } >> "$GITHUB_OUTPUT"
             exit 1
           fi
 
       - name: Push to VIP
         env:
           GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
-        run: git push vip "HEAD:refs/heads/${{ inputs.target_branch }}" --force
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: git push vip "HEAD:refs/heads/${TARGET_BRANCH}" --force
 
       - name: Identify the failing step (for Slack message)
         id: failing_step
@@ -237,11 +254,12 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          TARGET_REPO: ${{ inputs.target_repo }}
+          AHEAD: ${{ steps.divergence_check.outputs.ahead_commits }}
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          TARGET_BRANCH="${{ inputs.target_branch }}"
-          TARGET_REPO="${{ inputs.target_repo }}"
-          ACTOR="${{ github.actor }}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          ACTOR="$GITHUB_ACTOR"
           # Prefer the triggering push commit over the workflow's own artifact commit.
           if [ -n "$HEAD_COMMIT_ID" ]; then
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
@@ -250,12 +268,11 @@ jobs:
             SHA_SHORT=$(git rev-parse --short HEAD)
             COMMIT_MSG=$(git log -1 --pretty=%s)
           fi
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          AHEAD="${{ steps.divergence_check.outputs.ahead_commits }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           PR_NUM=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#' || true)
           PR_LINE=""
           if [ -n "$PR_NUM" ]; then
-            PR_LINE=" · <${{ github.server_url }}/${{ github.repository }}/pull/${PR_NUM}|PR #${PR_NUM}>"
+            PR_LINE=" · <${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUM}|PR #${PR_NUM}>"
           fi
           PAYLOAD=$(jq -n \
             --arg repo "$REPO_NAME" \
@@ -267,11 +284,11 @@ jobs:
             --arg msg "$COMMIT_MSG" \
             --arg pr_line "$PR_LINE" \
             --arg run_url "$RUN_URL" \
-            --arg run_num "${{ github.run_number }}" \
+            --arg run_num "$GITHUB_RUN_NUMBER" \
             '{
-              text: "⚠️ \($repo) \($branch) sync blocked — VIP has commits Firecrown doesn't",
+              text: "⚠️ \($repo) \($branch) sync blocked — VIP has commits Firecrown does not",
               blocks: [
-                { type: "section", text: { type: "mrkdwn", text: "⚠️ *\($repo)* `\($branch)` sync blocked — VIP has commits Firecrown doesn't" } },
+                { type: "section", text: { type: "mrkdwn", text: "⚠️ *\($repo)* `\($branch)` sync blocked — VIP has commits Firecrown does not" } },
                 { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg)\nby @\($actor)" + $pr_line) } },
                 { type: "section", text: { type: "mrkdwn", text: "VIP-only commits:" } },
                 { type: "rich_text", elements: [ { type: "rich_text_preformatted", elements: [ { type: "text", text: $ahead } ] } ] },
@@ -288,10 +305,11 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          FAILING_STEP: ${{ steps.failing_step.outputs.name }}
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          TARGET_BRANCH="${{ inputs.target_branch }}"
-          ACTOR="${{ github.actor }}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          ACTOR="$GITHUB_ACTOR"
           if [ -n "$HEAD_COMMIT_ID" ]; then
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
             COMMIT_MSG=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1)
@@ -299,13 +317,12 @@ jobs:
             SHA_SHORT=$(git rev-parse --short HEAD)
             COMMIT_MSG=$(git log -1 --pretty=%s)
           fi
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          FAILING_STEP="${{ steps.failing_step.outputs.name }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           [ -z "$FAILING_STEP" ] && FAILING_STEP="unknown step"
           PR_NUM=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#' || true)
           PR_LINE=""
           if [ -n "$PR_NUM" ]; then
-            PR_LINE=" · <${{ github.server_url }}/${{ github.repository }}/pull/${PR_NUM}|PR #${PR_NUM}>"
+            PR_LINE=" · <${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUM}|PR #${PR_NUM}>"
           fi
           PAYLOAD=$(jq -n \
             --arg repo "$REPO_NAME" \
@@ -316,7 +333,7 @@ jobs:
             --arg msg "$COMMIT_MSG" \
             --arg pr_line "$PR_LINE" \
             --arg run_url "$RUN_URL" \
-            --arg run_num "${{ github.run_number }}" \
+            --arg run_num "$GITHUB_RUN_NUMBER" \
             '{
               text: "❌ \($repo) \($branch) sync failed at \($step)",
               blocks: [
@@ -334,11 +351,11 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          TARGET_REPO: ${{ inputs.target_repo }}
         run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          TARGET_BRANCH="${{ inputs.target_branch }}"
-          TARGET_REPO="${{ inputs.target_repo }}"
-          ACTOR="${{ github.actor }}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          ACTOR="$GITHUB_ACTOR"
           if [ -n "$HEAD_COMMIT_ID" ]; then
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
             COMMIT_MSG=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1)
@@ -346,7 +363,7 @@ jobs:
             SHA_SHORT=$(git rev-parse --short HEAD)
             COMMIT_MSG=$(git log -1 --pretty=%s)
           fi
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           if [ "$TARGET_BRANCH" = "production" ]; then
             EMOJI="🚀"
           else
@@ -355,7 +372,7 @@ jobs:
           PR_NUM=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#' || true)
           PR_LINE=""
           if [ -n "$PR_NUM" ]; then
-            PR_LINE=" · <${{ github.server_url }}/${{ github.repository }}/pull/${PR_NUM}|PR #${PR_NUM}>"
+            PR_LINE=" · <${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUM}|PR #${PR_NUM}>"
           fi
           PAYLOAD=$(jq -n \
             --arg repo "$REPO_NAME" \
@@ -367,7 +384,7 @@ jobs:
             --arg pr_line "$PR_LINE" \
             --arg emoji "$EMOJI" \
             --arg run_url "$RUN_URL" \
-            --arg run_num "${{ github.run_number }}" \
+            --arg run_num "$GITHUB_RUN_NUMBER" \
             '{
               text: "\($emoji) \($repo) → \($target):\($branch)",
               blocks: [
