@@ -1,0 +1,181 @@
+name: Sandbox guards
+
+# Required checks for the sandbox flow (sandbox environment plan, Guards).
+#
+#   Leak check, on PRs into develop and into sandbox. Fails if the branch carries
+#   any merge made on sandbox, or commits from another branch that is on sandbox
+#   and has not landed in develop. Either would carry someone's unreviewed work,
+#   or sandbox's mixed contents, into develop.
+#
+#   .github check, on PRs into sandbox. Fails if the branch changes .github/
+#   since it left develop, so nobody's unreviewed workflow change (devs'
+#   included) becomes sandbox's deploy. PRs into develop pass this step: dev
+#   review covers .github/ there.
+#
+# Callers trigger on pull_request_target, so the guard that runs is the base
+# branch's copy and a PR can't edit the check that judges it. The job never
+# checks out or runs the PR's code: it fetches the PR's commits as git objects
+# and reads them with rev-list, log and diff only. It needs no secrets; callers
+# must not pass `secrets: inherit`.
+#
+# Make the job a required status check from the GitHub Actions app. Don't add a
+# paths: filter or a job-level if: in the caller, because a skipped job counts
+# as a pass.
+#
+# Sandbox merges are known from three sources, because a rebuild rewrites
+# sandbox's history:
+#   1. merge commits now on sandbox (git rev-list --merges develop..sandbox);
+#   2. the merge commit of every PR ever merged into sandbox (GitHub's records);
+#   3. any commit with a "Sandbox-Merge:" trailer. The rebuild job must add this
+#      trailer to every merge it makes.
+
+on:
+  workflow_call:
+    inputs:
+      develop_branch:
+        description: 'Branch that work starts from and lands in'
+        required: false
+        type: string
+        default: 'develop'
+      sandbox_branch:
+        description: 'Branch the sandbox environment deploys'
+        required: false
+        type: string
+        default: 'sandbox'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guards:
+    name: Leak and .github checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      DEVELOP: ${{ inputs.develop_branch }}
+      SANDBOX: ${{ inputs.sandbox_branch }}
+    steps:
+      - name: Check the event
+        run: |
+          if [ -z "$PR_NUMBER" ] || [ -z "$HEAD_SHA" ]; then
+            echo "::error::Sandbox guards run on pull_request_target (or pull_request) events only."
+            exit 1
+          fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::error::PRs from forks are not part of the sandbox flow. Push the branch to $REPO and open the PR from there."
+            exit 1
+          fi
+
+      # Base branch only. The PR's tree is never checked out.
+      - name: Checkout base
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+
+      - name: List PRs merged into sandbox
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # number, head ref, head sha, merge commit sha
+          gh api --paginate "repos/$REPO/pulls?state=closed&base=$SANDBOX&per_page=100" \
+            --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha, .merge_commit_sha] | @tsv' \
+            > "$RUNNER_TEMP/sandbox-prs.tsv"
+          echo "PRs merged into $SANDBOX: $(wc -l < "$RUNNER_TEMP/sandbox-prs.tsv")"
+
+      - name: Fetch the PR and sandbox heads
+        run: |
+          set -euo pipefail
+          refs=("+refs/heads/$DEVELOP:refs/remotes/origin/$DEVELOP" "+refs/pull/$PR_NUMBER/head:refs/guards/pr")
+          while IFS=$'\t' read -r num _ _ _; do
+            refs+=("+refs/pull/$num/head:refs/guards/sandbox-pr/$num")
+          done < "$RUNNER_TEMP/sandbox-prs.tsv"
+          if ! git fetch --no-tags --quiet origin "${refs[@]}"; then
+            echo "::error::Couldn't fetch $DEVELOP, this PR's head, or the head of a PR merged into $SANDBOX. Failing closed."
+            exit 1
+          fi
+          if git fetch --no-tags --quiet origin "+refs/heads/$SANDBOX:refs/remotes/origin/$SANDBOX"; then
+            echo "HAS_SANDBOX=true" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No $SANDBOX branch yet; checking PR records and trailers only."
+            echo "HAS_SANDBOX=false" >> "$GITHUB_ENV"
+          fi
+          if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            echo "::error::Commit $HEAD_SHA is no longer the PR's head (force-pushed?). The run for the new head decides."
+            exit 1
+          fi
+
+      - name: Leak check
+        env:
+          RECORDS: ${{ runner.temp }}/sandbox-prs.tsv
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/guards"; mkdir -p "$T"
+          git rev-list "origin/$DEVELOP..$HEAD_SHA" | sort -u > "$T/range"
+          echo "Commits on this branch beyond $DEVELOP: $(wc -l < "$T/range")"
+          fail=0
+          {
+            if [ "$HAS_SANDBOX" = true ]; then git rev-list --merges "origin/$DEVELOP..origin/$SANDBOX"; fi
+            cut -f4 "$RECORDS"
+            git log --format='%H %(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' "origin/$DEVELOP..$HEAD_SHA" \
+              | awk 'NF > 1 { print $1 }'
+          } | { grep -E '^[0-9a-f]{40}$' || true; } | sort -u > "$T/sandbox-merges"
+          comm -12 "$T/range" "$T/sandbox-merges" > "$T/hit-merges"
+          if [ -s "$T/hit-merges" ]; then
+            fail=1
+            echo "::error::This branch contains $(wc -l < "$T/hit-merges") merge(s) made on $SANDBOX. Sandbox's contents would ride into $DEVELOP."
+            while read -r c; do echo "  $(git log -1 --format='%h %s' "$c")"; done < "$T/hit-merges"
+          fi
+          # Other branches on sandbox that haven't landed: their commits beyond develop.
+          while IFS=$'\t' read -r num ref sha _; do
+            [ "$ref" = "$HEAD_REF" ] && continue
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "::error::Can't read the head of sandbox PR #$num ($sha). Failing closed."
+              fail=1; continue
+            fi
+            git rev-list "origin/$DEVELOP..$sha" | sort -u > "$T/theirs"
+            comm -12 "$T/range" "$T/theirs" > "$T/shared"
+            if [ -s "$T/shared" ]; then
+              fail=1
+              echo "::error::This branch contains $(wc -l < "$T/shared") commit(s) from '$ref' (on $SANDBOX via #$num), which hasn't landed in $DEVELOP."
+              head -5 "$T/shared" | while read -r c; do echo "  $(git log -1 --format='%h %s' "$c")"; done
+            fi
+          done < "$RECORDS"
+          if [ "$fail" = 1 ]; then
+            {
+              echo "### Leak check failed"
+              echo "This branch carries work that isn't its own: a merge made on \`$SANDBOX\`, or commits from another branch that is on \`$SANDBOX\`."
+              echo "A branch like this can't be cleaned in place. Start a new branch from \`$DEVELOP\`, re-apply only your own changes, and open the PR from it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Leak check passed."
+
+      - name: .github check (PRs into sandbox)
+        run: |
+          set -euo pipefail
+          if [ "$BASE_REF" != "$SANDBOX" ]; then
+            echo "PR into $BASE_REF: .github/ changes are covered by dev review there. Passing."
+            exit 0
+          fi
+          mb=$(git merge-base "origin/$DEVELOP" "$HEAD_SHA")
+          if ! git diff --quiet "$mb" "$HEAD_SHA" -- .github; then
+            echo "::error::This branch changes .github/ since it left $DEVELOP. Workflow changes go through a reviewed PR into $DEVELOP, never onto $SANDBOX."
+            git diff --stat "$mb" "$HEAD_SHA" -- .github
+            {
+              echo "### .github check failed"
+              echo "Changes under \`.github/\` can't go onto \`$SANDBOX\`. Land them through a reviewed PR into \`$DEVELOP\`; the next rebuild brings them to \`$SANDBOX\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo ".github check passed."

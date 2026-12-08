@@ -88,6 +88,48 @@ The following workflows predate the Terraform migration and are used by WordPres
 - `ai-issue-agent.yml` — AI-assisted issue triage
 - `vip-sync.yml` — WordPress VIP sync
 - `vip-reverse-sync.yml` — WordPress VIP reverse sync
+- `sandbox-guards.yml` — leak check and `.github/` check for the sandbox flow (below)
+
+---
+
+### `sandbox-guards.yml` — Sandbox leak and `.github/` checks
+
+Required checks for sites that use a `sandbox` branch and VIP sandbox environment.
+
+- **Leak check** (PRs into `develop` and `sandbox`): fails if the branch contains a merge made on `sandbox`, or commits from another branch that is on `sandbox` and hasn't landed in `develop`. A failing branch can't be cleaned in place: start a new branch from `develop` and re-apply the work.
+- **`.github` check** (PRs into `sandbox`): fails if the branch changes `.github/` since it left `develop`.
+
+Sandbox merges are recognised from the merge commits now on `sandbox`, the merge commit of every PR ever merged into `sandbox`, and any commit with a `Sandbox-Merge:` trailer. **The sandbox rebuild job must add that trailer to every merge it makes**, because a rebuild rewrites `sandbox`'s history.
+
+**Inputs:** `develop_branch` (default `develop`), `sandbox_branch` (default `sandbox`). No secrets.
+
+**Example caller** (`.github/workflows/sandbox-guards.yml` on `develop`):
+
+```yaml
+name: Sandbox guards
+
+on:
+  pull_request_target:
+    branches: [develop, sandbox]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: sandbox-guards-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guards:
+    uses: Firecrown-Media/gh-shared-workflows/.github/workflows/sandbox-guards.yml@main
+```
+
+- `pull_request_target` runs the base branch's copy of the check, so a PR can't edit the check that judges it. The job never checks out or runs the PR's code; it reads the PR's commits with git only.
+- Require the check (`guards / Leak and .github checks`) from the **GitHub Actions** app on `develop` and `sandbox`, so nobody can post a passing status through the API.
+- No `paths:` filter, no job-level `if:`, no `secrets: inherit`: a skipped job counts as a pass, and the check needs no secrets.
+- Keep "Always suggest updating pull request branches" off, and never require up-to-date branches on `sandbox`.
 
 ---
 
