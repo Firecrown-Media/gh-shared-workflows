@@ -22,24 +22,28 @@ name: Sandbox guards
 # must not pass `secrets: inherit`.
 #
 # Make the job a required status check from the GitHub Actions app: require
-# "... (develop)" on develop and "... (sandbox)" on sandbox. The base branch is
-# in the job name because check runs belong to a commit, not a PR: one branch
-# with PRs into both develop and sandbox would otherwise share one check, and
-# the develop run (which skips the .github check) could turn the sandbox PR
-# green. Don't add a paths: filter or a job-level if: in the caller, because a
-# skipped job counts as a pass.
+# "<caller job id> / Leak and .github checks (develop)" on develop and
+# "... (sandbox)" on sandbox. The base branch is in the job name because check
+# runs belong to a commit, not a PR. Don't add a paths: filter (a filtered-out
+# run leaves the required check pending) or a job-level if: (a skipped job
+# counts as a pass) in the caller.
+#
+# Branches are always named by full ref (refs/guards/...), never by short name.
 #
 # Sandbox merges are known from three sources, because a rebuild rewrites
 # sandbox's history:
-#   1. merge commits now on sandbox (git rev-list --merges develop..sandbox);
+#   1. merge commits on sandbox's first-parent chain that aren't on develop or
+#      the default branch;
 #   2. the merge commit of every PR ever merged into sandbox (GitHub's records);
-#   3. any commit with a "Sandbox-Merge:" trailer. The rebuild job must add this
-#      trailer to every merge it makes.
+#   3. any commit with a "Sandbox-Merge: <branch> <sha>" trailer (last paragraph
+#      of the message, non-empty value). The rebuild job must add this trailer
+#      to every merge it makes, and should check it is there before pushing.
 # Sandbox must take merge commits only: a rebase or squash merge into sandbox
 # would put copies there that none of these sources records.
 #
-# A branch counts as landed once a merged PR into develop from the same branch
-# contains its commits, so squash-merged branches count too.
+# A commit counts as landed once develop or the default branch contains it, or
+# once the head of any merged PR into develop contains it (so squash-merged
+# PRs count too).
 #
 # What it catches: merging sandbox into a branch, branching from sandbox, and
 # branching from (or merging) someone else's branch that is on sandbox. It
@@ -59,6 +63,11 @@ on:
         required: false
         type: string
         default: 'sandbox'
+      default_branch:
+        description: 'Release branch whose commits never count as sandbox work. Empty (default) uses the repository default branch.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -68,6 +77,7 @@ jobs:
   guards:
     name: Leak and .github checks (${{ github.event.pull_request.base.ref }})
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -81,6 +91,7 @@ jobs:
       BASE_REF: ${{ github.event.pull_request.base.ref }}
       DEVELOP: ${{ inputs.develop_branch }}
       SANDBOX: ${{ inputs.sandbox_branch }}
+      DEFAULT: ${{ inputs.default_branch || github.event.repository.default_branch }}
     steps:
       - name: Check the event
         run: |
@@ -92,13 +103,20 @@ jobs:
             echo "::error::PRs from forks are not part of the sandbox flow. Push the branch to $REPO and open the PR from there."
             exit 1
           fi
+          if [ -z "$DEFAULT" ]; then
+            echo "::error::Couldn't tell the repository's default branch. Not caused by your change: ask a dev."
+            exit 1
+          fi
 
-      # Base branch only. The PR's tree is never checked out.
+      # Base branch only, and only its .github/ folder (sparse checkout also
+      # makes this a blob-less partial clone). The PR's tree is never checked out.
       - name: Checkout base
         uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
 
       - name: List PRs merged into sandbox and develop
         env:
@@ -109,39 +127,45 @@ jobs:
           gh api --paginate "repos/$REPO/pulls?state=closed&base=$SANDBOX&per_page=100" \
             --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha, .merge_commit_sha, .user.login] | @tsv' \
             > "$RUNNER_TEMP/sandbox-prs.tsv"
-          # Landed: number, head ref, head sha of merged PRs into develop from a branch that was on sandbox
-          cut -f2 "$RUNNER_TEMP/sandbox-prs.tsv" | sort -u > "$RUNNER_TEMP/sandbox-refs"
-          gh api --paginate "repos/$REPO/pulls?state=closed&base=$DEVELOP&per_page=100" \
-            --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha] | @tsv' \
-            | awk -F'\t' 'NR == FNR { want[$0] = 1; next } ($2 in want)' "$RUNNER_TEMP/sandbox-refs" - \
-            > "$RUNNER_TEMP/landed-prs.tsv"
-          echo "PRs merged into $SANDBOX: $(wc -l < "$RUNNER_TEMP/sandbox-prs.tsv"); of their branches, PRs merged into $DEVELOP: $(wc -l < "$RUNNER_TEMP/landed-prs.tsv")"
+          # Landed: number, head ref, head sha of every merged PR into develop.
+          # Only needed when something has been on sandbox.
+          : > "$RUNNER_TEMP/landed-prs.tsv"
+          if [ -s "$RUNNER_TEMP/sandbox-prs.tsv" ]; then
+            gh api --paginate "repos/$REPO/pulls?state=closed&base=$DEVELOP&per_page=100" \
+              --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha] | @tsv' \
+              > "$RUNNER_TEMP/landed-prs.tsv"
+          fi
+          echo "PRs merged into $SANDBOX: $(wc -l < "$RUNNER_TEMP/sandbox-prs.tsv"); PRs merged into $DEVELOP read: $(wc -l < "$RUNNER_TEMP/landed-prs.tsv")"
 
-      - name: Fetch the PR and sandbox heads
+      - name: Fetch the PR and branch heads
         run: |
           set -euo pipefail
-          refs=("+refs/heads/$DEVELOP:refs/remotes/origin/$DEVELOP" "+refs/pull/$PR_NUMBER/head:refs/guards/pr")
-          while IFS=$'\t' read -r num _; do
-            refs+=("+refs/pull/$num/head:refs/guards/sandbox-pr/$num")
-          done < "$RUNNER_TEMP/sandbox-prs.tsv"
-          while IFS=$'\t' read -r num _; do
-            refs+=("+refs/pull/$num/head:refs/guards/landed-pr/$num")
-          done < "$RUNNER_TEMP/landed-prs.tsv"
-          if ! git fetch --no-tags --quiet origin "${refs[@]}"; then
-            echo "::error::Couldn't fetch $DEVELOP, this PR's head, or the head of a PR merged into $SANDBOX or $DEVELOP. Failing closed."
+          {
+            echo "+refs/heads/$DEVELOP:refs/guards/develop"
+            echo "+refs/heads/$DEFAULT:refs/guards/default"
+            echo "+refs/pull/$PR_NUMBER/head:refs/guards/pr"
+            while IFS=$'\t' read -r num _; do
+              echo "+refs/pull/$num/head:refs/guards/sandbox-pr/$num"
+            done < "$RUNNER_TEMP/sandbox-prs.tsv"
+            while IFS=$'\t' read -r num _; do
+              echo "+refs/pull/$num/head:refs/guards/landed-pr/$num"
+            done < "$RUNNER_TEMP/landed-prs.tsv"
+          } > "$RUNNER_TEMP/refspecs"
+          if ! git fetch --no-tags --quiet --stdin origin < "$RUNNER_TEMP/refspecs"; then
+            echo "::error::Couldn't fetch $DEVELOP, $DEFAULT, this PR's head, or the head of a merged PR. Not caused by your change: ask a dev. Failing closed."
             exit 1
           fi
-          # Exit 2 means the branch doesn't exist; anything else is an error and fails closed.
-          rc=0; git ls-remote --exit-code --heads origin "$SANDBOX" > /dev/null || rc=$?
-          if [ "$rc" = 0 ]; then
-            git fetch --no-tags --quiet origin "+refs/heads/$SANDBOX:refs/remotes/origin/$SANDBOX"
+          # Exact match only: ls-remote patterns also match e.g. refs/heads/x/sandbox.
+          if ! heads=$(git ls-remote origin "refs/heads/$SANDBOX"); then
+            echo "::error::Couldn't check whether $SANDBOX exists. Not caused by your change: ask a dev. Failing closed."
+            exit 1
+          fi
+          if printf '%s\n' "$heads" | awk -v r="refs/heads/$SANDBOX" '$2 == r { found = 1 } END { exit !found }'; then
+            git fetch --no-tags --quiet origin "+refs/heads/$SANDBOX:refs/guards/sandbox"
             echo "HAS_SANDBOX=true" >> "$GITHUB_ENV"
-          elif [ "$rc" = 2 ]; then
+          else
             echo "::notice::No $SANDBOX branch yet; checking PR records and trailers only."
             echo "HAS_SANDBOX=false" >> "$GITHUB_ENV"
-          else
-            echo "::error::Couldn't check whether $SANDBOX exists (git ls-remote exit $rc). Failing closed."
-            exit 1
           fi
           # refs/pull/N/head can lag a push for a moment; fetch the exact commit before giving up.
           if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
@@ -159,47 +183,50 @@ jobs:
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP/guards"; mkdir -p "$T"
-          git rev-list "origin/$DEVELOP..$HEAD_SHA" | sort -u > "$T/range"
+          D=refs/guards/develop M=refs/guards/default S=refs/guards/sandbox
+          git rev-list "$HEAD_SHA" "^$D" | sort -u > "$T/range"
           echo "Commits on this branch beyond $DEVELOP: $(wc -l < "$T/range")"
           fail=0
           {
-            if [ "$HAS_SANDBOX" = true ]; then git rev-list --merges --first-parent "origin/$DEVELOP..origin/$SANDBOX"; fi
+            if [ "$HAS_SANDBOX" = true ]; then git rev-list --merges --first-parent "$S" "^$D" "^$M"; fi
             cut -f4 "$RECORDS"
-            git log --format='%H %(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' "origin/$DEVELOP..$HEAD_SHA" \
+            git log --format='%H %(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' "$HEAD_SHA" "^$D" \
               | awk 'NF > 1 { print $1 }'
           } | { grep -E '^[0-9a-f]{40}$' || true; } | sort -u > "$T/sandbox-merges"
           comm -12 "$T/range" "$T/sandbox-merges" > "$T/hit-merges"
           if [ -s "$T/hit-merges" ]; then
             fail=1
-            echo "::error::This branch contains $(wc -l < "$T/hit-merges") merge(s) made on $SANDBOX. Sandbox's contents would ride into $DEVELOP."
-            while read -r c; do echo "  $(git log -1 --format='%h %s' "$c")"; done < "$T/hit-merges"
+            echo "::error::This branch contains $(wc -l < "$T/hit-merges") merge(s) made on $SANDBOX, so sandbox's contents would ride into $DEVELOP. The usual cause is merging $SANDBOX into the branch, for example with Update branch or Resolve conflicts on a PR into $SANDBOX."
+            head -5 "$T/hit-merges" | while read -r c; do git log -1 --format='  %h' "$c"; done
           fi
-          # Other branches on sandbox: their commits that haven't landed in develop,
-          # through a merge or through a squash-merged PR from the same branch.
+          # Landed: develop, the default branch, and the head of every merged PR into develop.
+          excl=("^$D" "^$M")
+          while IFS=$'\t' read -r _ _ lsha; do
+            if git cat-file -e "$lsha^{commit}" 2>/dev/null; then excl+=("^$lsha"); fi
+          done < "$LANDED"
+          # Other branches on sandbox: their commits that haven't landed.
           while IFS=$'\t' read -r num ref sha _ login; do
-            # This branch's own earlier versions on sandbox (same branch, same author).
-            if [ "$ref" = "$HEAD_REF" ] && [ "$login" = "$PR_AUTHOR" ]; then continue; fi
             if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
-              echo "::error::Can't read the head of sandbox PR #$num ($sha). Failing closed."
+              echo "::error::Can't read the head of sandbox PR #$num. Not caused by your change: ask a dev. Failing closed."
               fail=1; continue
             fi
-            excl=("^origin/$DEVELOP")
-            while IFS=$'\t' read -r _ lref lsha; do
-              if [ "$lref" = "$ref" ] && git cat-file -e "$lsha^{commit}" 2>/dev/null; then excl+=("^$lsha"); fi
-            done < "$LANDED"
+            # This branch's own earlier versions: same branch, and the same author or a version this branch builds on.
+            if [ "$ref" = "$HEAD_REF" ] && { [ "$login" = "$PR_AUTHOR" ] || git merge-base --is-ancestor "$sha" "$HEAD_SHA" 2>/dev/null; }; then
+              continue
+            fi
             git rev-list "$sha" "${excl[@]}" | sort -u > "$T/theirs"
             comm -12 "$T/range" "$T/theirs" > "$T/shared"
             if [ -s "$T/shared" ]; then
               fail=1
-              echo "::error::This branch contains $(wc -l < "$T/shared") commit(s) from '$ref' (on $SANDBOX via #$num), and no PR from that branch into $DEVELOP has landed them."
-              head -5 "$T/shared" | while read -r c; do echo "  $(git log -1 --format='%h %s' "$c")"; done
+              echo "::error::This branch contains $(wc -l < "$T/shared") commit(s) from '$ref' (on $SANDBOX via #$num) that haven't landed in $DEVELOP."
+              head -5 "$T/shared" | while read -r c; do git log -1 --format='  %h' "$c"; done
             fi
           done < "$RECORDS"
           if [ "$fail" = 1 ]; then
             {
               echo "### Leak check failed"
               echo "This branch carries work that isn't its own: a merge made on \`$SANDBOX\`, or commits from another branch that is on \`$SANDBOX\`."
-              echo "A branch like this can't be cleaned in place. Start a new branch from \`$DEVELOP\`, re-apply only your own changes, and open the PR from it."
+              echo "A branch like this can't be cleaned in place. Start a new branch from \`$DEVELOP\` and copy your own changes into new commits (cherry-pick or redo them). Reusing the old commits fails again."
               echo "If the other branch has landed in \`$DEVELOP\` since this ran, re-run this check."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
@@ -213,10 +240,10 @@ jobs:
             echo "PR into $BASE_REF: .github/ changes are covered by dev review there. Passing."
             exit 0
           fi
-          mb=$(git merge-base "origin/$DEVELOP" "$HEAD_SHA")
-          if ! git diff --quiet "$mb" "$HEAD_SHA" -- .github; then
+          mb=$(git merge-base refs/guards/develop "$HEAD_SHA")
+          if ! git diff --quiet --ignore-submodules=none --no-ext-diff --no-textconv "$mb" "$HEAD_SHA" -- .github; then
             echo "::error::This branch changes .github/ since it left $DEVELOP. Workflow changes go through a reviewed PR into $DEVELOP, never onto $SANDBOX."
-            git diff --stat "$mb" "$HEAD_SHA" -- .github
+            git diff --name-status --ignore-submodules=none --no-ext-diff --no-textconv "$mb" "$HEAD_SHA" -- .github | tr -d '\r' | head -20
             {
               echo "### .github check failed"
               echo "Changes under \`.github/\` can't go onto \`$SANDBOX\`. Land them through a reviewed PR into \`$DEVELOP\`; the next rebuild brings them to \`$SANDBOX\`."
