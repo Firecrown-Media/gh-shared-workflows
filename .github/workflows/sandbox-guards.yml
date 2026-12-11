@@ -124,16 +124,22 @@ jobs:
         run: |
           set -euo pipefail
           # Sandbox records: number, head ref, head sha, merge commit sha, author
-          gh api --paginate "repos/$REPO/pulls?state=closed&base=$SANDBOX&per_page=100" \
+          if ! gh api --paginate "repos/$REPO/pulls?state=closed&base=$SANDBOX&per_page=100" \
             --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha, .merge_commit_sha, .user.login] | @tsv' \
-            > "$RUNNER_TEMP/sandbox-prs.tsv"
+            > "$RUNNER_TEMP/sandbox-prs.tsv"; then
+            echo "::error::Couldn't read the PRs merged into $SANDBOX from the GitHub API. Not caused by your change: ask a dev. Failing closed."
+            exit 1
+          fi
           # Landed: number, head ref, head sha of every merged PR into develop.
           # Only needed when something has been on sandbox.
           : > "$RUNNER_TEMP/landed-prs.tsv"
           if [ -s "$RUNNER_TEMP/sandbox-prs.tsv" ]; then
-            gh api --paginate "repos/$REPO/pulls?state=closed&base=$DEVELOP&per_page=100" \
+            if ! gh api --paginate "repos/$REPO/pulls?state=closed&base=$DEVELOP&per_page=100" \
               --jq '.[] | select(.merged_at != null) | [.number, .head.ref, .head.sha] | @tsv' \
-              > "$RUNNER_TEMP/landed-prs.tsv"
+              > "$RUNNER_TEMP/landed-prs.tsv"; then
+              echo "::error::Couldn't read the PRs merged into $DEVELOP from the GitHub API. Not caused by your change: ask a dev. Failing closed."
+              exit 1
+            fi
           fi
           echo "PRs merged into $SANDBOX: $(wc -l < "$RUNNER_TEMP/sandbox-prs.tsv"); PRs merged into $DEVELOP read: $(wc -l < "$RUNNER_TEMP/landed-prs.tsv")"
 
@@ -161,7 +167,10 @@ jobs:
             exit 1
           fi
           if printf '%s\n' "$heads" | awk -v r="refs/heads/$SANDBOX" '$2 == r { found = 1 } END { exit !found }'; then
-            git fetch --no-tags --quiet origin "+refs/heads/$SANDBOX:refs/guards/sandbox"
+            if ! git fetch --no-tags --quiet origin "+refs/heads/$SANDBOX:refs/guards/sandbox"; then
+              echo "::error::Couldn't fetch $SANDBOX. Not caused by your change: ask a dev. Failing closed."
+              exit 1
+            fi
             echo "HAS_SANDBOX=true" >> "$GITHUB_ENV"
           else
             echo "::notice::No $SANDBOX branch yet; checking PR records and trailers only."
@@ -218,7 +227,7 @@ jobs:
             comm -12 "$T/range" "$T/theirs" > "$T/shared"
             if [ -s "$T/shared" ]; then
               fail=1
-              echo "::error::This branch contains $(wc -l < "$T/shared") commit(s) from '$ref' (on $SANDBOX via #$num) that haven't landed in $DEVELOP."
+              echo "::error::This branch contains $(wc -l < "$T/shared") commit(s) from '${ref//%/%25}' (on $SANDBOX via #$num) that haven't landed in $DEVELOP."
               head -5 "$T/shared" | while read -r c; do git log -1 --format='  %h' "$c"; done
             fi
           done < "$RECORDS"
@@ -228,6 +237,7 @@ jobs:
               echo "This branch carries work that isn't its own: a merge made on \`$SANDBOX\`, or commits from another branch that is on \`$SANDBOX\`."
               echo "A branch like this can't be cleaned in place. Start a new branch from \`$DEVELOP\` and copy your own changes into new commits (cherry-pick or redo them). Reusing the old commits fails again."
               echo "If the other branch has landed in \`$DEVELOP\` since this ran, re-run this check."
+              echo "If someone else put an earlier version of this branch on \`$SANDBOX\` and the branch was rewound or amended since, ask them to open the PR, or copy your changes to a new branch."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -240,10 +250,13 @@ jobs:
             echo "PR into $BASE_REF: .github/ changes are covered by dev review there. Passing."
             exit 0
           fi
-          mb=$(git merge-base refs/guards/develop "$HEAD_SHA")
+          if ! mb=$(git merge-base refs/guards/develop "$HEAD_SHA"); then
+            echo "::error::This branch shares no history with $DEVELOP. Start a new branch from $DEVELOP and re-apply your changes, or ask a dev."
+            exit 1
+          fi
           if ! git diff --quiet --ignore-submodules=none --no-ext-diff --no-textconv "$mb" "$HEAD_SHA" -- .github; then
             echo "::error::This branch changes .github/ since it left $DEVELOP. Workflow changes go through a reviewed PR into $DEVELOP, never onto $SANDBOX."
-            git diff --name-status --ignore-submodules=none --no-ext-diff --no-textconv "$mb" "$HEAD_SHA" -- .github | tr -d '\r' | head -20
+            git diff --name-status --ignore-submodules=none --no-ext-diff --no-textconv "$mb" "$HEAD_SHA" -- .github | tr -d '\r' | sed -n '1,20p'
             {
               echo "### .github check failed"
               echo "Changes under \`.github/\` can't go onto \`$SANDBOX\`. Land them through a reviewed PR into \`$DEVELOP\`; the next rebuild brings them to \`$SANDBOX\`."
