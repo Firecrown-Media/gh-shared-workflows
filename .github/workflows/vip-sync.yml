@@ -34,16 +34,19 @@ jobs:
 
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Configure git identity
+        id: git_identity
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Setup PHP
+        id: setup_php
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ inputs.php_version }}
@@ -51,6 +54,7 @@ jobs:
           coverage: none
 
       - name: Setup Node
+        id: setup_node
         uses: actions/setup-node@v5
         with:
           node-version: ${{ inputs.node_version }}
@@ -154,6 +158,7 @@ jobs:
       # ${{ }} into the script text before the shell parses it, so any value containing
       # quotes, $( ) or backticks would run as code on a runner that holds the deploy key.
       - name: Setup SSH deploy key
+        id: ssh_key
         env:
           VIP_DEPLOY_KEY: ${{ secrets.VIP_DEPLOY_TOKEN }}
         run: |
@@ -163,11 +168,13 @@ jobs:
           ssh-keyscan github.com >> ~/.ssh/known_hosts
 
       - name: Add VIP remote
+        id: vip_remote
         env:
           TARGET_REPO: ${{ inputs.target_repo }}
         run: git remote add vip "git@github.com:${TARGET_REPO}.git"
 
       - name: Fetch VIP branch
+        id: vip_fetch
         env:
           GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
@@ -191,7 +198,7 @@ jobs:
           #
           # Real VIP-side hotfixes from VIP staff have different authors
           # and messages, so they still surface here and still block.
-          AHEAD=$(git log "HEAD..vip/${TARGET_BRANCH}" \
+          AHEAD=$(git log "HEAD..refs/remotes/vip/${TARGET_BRANCH}" \
                     --format='%h %an: %s' \
                   | grep -v '^[a-f0-9]\+ github-actions\[bot\]: ci: build deploy artifacts' \
                   || true)
@@ -211,6 +218,7 @@ jobs:
           fi
 
       - name: Push to VIP
+        id: vip_push
         env:
           GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
@@ -220,32 +228,29 @@ jobs:
         id: failing_step
         if: failure() && steps.divergence_check.outcome != 'failure'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        continue-on-error: true
+          S_CHECKOUT: ${{ steps.checkout.outcome }}
+          S_GIT_IDENTITY: ${{ steps.git_identity.outcome }}
+          S_SETUP_PHP: ${{ steps.setup_php.outcome }}
+          S_SETUP_NODE: ${{ steps.setup_node.outcome }}
+          S_BUILD: ${{ steps.build_artifacts.outcome }}
+          S_STAGE: ${{ steps.stage_artifacts.outcome }}
+          S_SSH_KEY: ${{ steps.ssh_key.outcome }}
+          S_VIP_REMOTE: ${{ steps.vip_remote.outcome }}
+          S_VIP_FETCH: ${{ steps.vip_fetch.outcome }}
+          S_VIP_PUSH: ${{ steps.vip_push.outcome }}
         run: |
-          # Primary: any failed step inside the sync job
-          NAME=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
-            --jq '.jobs[] | select(.name | startswith("Sync to")) | .steps[] | select(.conclusion == "failure") | .name' \
-            | head -1)
-          # Fallback 1: any failed step across all jobs (covers reusable-workflow indirection edge cases)
-          if [ -z "$NAME" ]; then
-            NAME=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
-              --jq '.jobs[] | .steps[] | select(.conclusion == "failure") | .name' \
-              | head -1)
-          fi
-          # Fallback 2: workflow-evaluation failures (no failed step exists in the API). Pull the
-          # first annotation message from the run's check_runs. This catches errors like
-          # "Secret X is required, but not provided while calling."
-          if [ -z "$NAME" ]; then
-            JOB_ID=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --jq '.jobs[0].id // empty')
-            if [ -n "$JOB_ID" ]; then
-              NAME=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${JOB_ID}/annotations" \
-                --jq '.[0].message // .[0].title // empty' 2>/dev/null \
-                | tr '\n' ' ' \
-                | head -c 120)
-            fi
-          fi
-          echo "name=${NAME:-unknown step}" >> $GITHUB_OUTPUT
+          # Name the first failed step from this job's own step outcomes. No API call:
+          # the caller's token is read-only, and the jobs API answers 403.
+          NAME=""
+          for pair in \
+            "S_CHECKOUT|Checkout" "S_GIT_IDENTITY|Configure git identity" "S_SETUP_PHP|Setup PHP" \
+            "S_SETUP_NODE|Setup Node" "S_BUILD|Build deploy artifacts" "S_STAGE|Stage built artifacts" \
+            "S_SSH_KEY|Setup SSH deploy key" "S_VIP_REMOTE|Add VIP remote" "S_VIP_FETCH|Fetch VIP branch" \
+            "S_VIP_PUSH|Push to VIP"; do
+            var="${pair%%|*}"
+            if [ "${!var:-}" = "failure" ]; then NAME="${pair#*|}"; break; fi
+          done
+          echo "name=${NAME:-workflow setup (see the run log)}" >> "$GITHUB_OUTPUT"
 
       - name: Notify Slack — divergence failure
         if: failure() && steps.divergence_check.outcome == 'failure' && env.SLACK_WEBHOOK_URL != ''
@@ -285,14 +290,15 @@ jobs:
             --arg pr_line "$PR_LINE" \
             --arg run_url "$RUN_URL" \
             --arg run_num "$GITHUB_RUN_NUMBER" \
-            '{
-              text: "⚠️ \($repo) \($branch) sync blocked — VIP has commits Firecrown does not",
+            'def esc: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
+            {
+              text: "⚠️ \($repo|esc) \($branch|esc) sync blocked — VIP has commits Firecrown does not",
               blocks: [
-                { type: "section", text: { type: "mrkdwn", text: "⚠️ *\($repo)* `\($branch)` sync blocked — VIP has commits Firecrown does not" } },
-                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg)\nby @\($actor)" + $pr_line) } },
+                { type: "section", text: { type: "mrkdwn", text: "⚠️ *\($repo|esc)* `\($branch|esc)` sync blocked — VIP has commits Firecrown does not" } },
+                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg|esc)\nby @\($actor|esc)" + $pr_line) } },
                 { type: "section", text: { type: "mrkdwn", text: "VIP-only commits:" } },
                 { type: "rich_text", elements: [ { type: "rich_text_preformatted", elements: [ { type: "text", text: $ahead } ] } ] },
-                { type: "section", text: { type: "mrkdwn", text: "Resolve: `gh workflow run vip-reverse-sync.yml --repo Firecrown-Media/\($repo) --ref main`" } },
+                { type: "section", text: { type: "mrkdwn", text: "Resolve: bring the VIP-only commits into this repo before deploying again (run the VIP reverse-sync workflow for this repo if it has one, or ask a dev)." } },
                 { type: "context", elements: [ { type: "mrkdwn", text: "Run #\($run_num) · <\($run_url)|view logs>" } ] }
               ]
             }')
@@ -334,11 +340,12 @@ jobs:
             --arg pr_line "$PR_LINE" \
             --arg run_url "$RUN_URL" \
             --arg run_num "$GITHUB_RUN_NUMBER" \
-            '{
-              text: "❌ \($repo) \($branch) sync failed at \($step)",
+            'def esc: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
+            {
+              text: "❌ \($repo|esc) \($branch|esc) sync failed at \($step|esc)",
               blocks: [
-                { type: "section", text: { type: "mrkdwn", text: "❌ *\($repo)* `\($branch)` sync failed at *\($step)*" } },
-                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg)\nby @\($actor)" + $pr_line) } },
+                { type: "section", text: { type: "mrkdwn", text: "❌ *\($repo|esc)* `\($branch|esc)` sync failed at *\($step|esc)*" } },
+                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg|esc)\nby @\($actor|esc)" + $pr_line) } },
                 { type: "context", elements: [ { type: "mrkdwn", text: "Run #\($run_num) · <\($run_url)|view logs>" } ] }
               ]
             }')
@@ -385,11 +392,12 @@ jobs:
             --arg emoji "$EMOJI" \
             --arg run_url "$RUN_URL" \
             --arg run_num "$GITHUB_RUN_NUMBER" \
-            '{
-              text: "\($emoji) \($repo) → \($target):\($branch)",
+            'def esc: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
+            {
+              text: "\($emoji) \($repo|esc) → \($target):\($branch|esc)",
               blocks: [
-                { type: "section", text: { type: "mrkdwn", text: "\($emoji) *\($repo)* → `\($target):\($branch)`" } },
-                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg)\nby @\($actor)" + $pr_line) } },
+                { type: "section", text: { type: "mrkdwn", text: "\($emoji) *\($repo|esc)* → `\($target):\($branch|esc)`" } },
+                { type: "section", text: { type: "mrkdwn", text: ("`\($sha)` \($msg|esc)\nby @\($actor|esc)" + $pr_line) } },
                 { type: "context", elements: [ { type: "mrkdwn", text: "Run #\($run_num) · <\($run_url)|view logs>" } ] }
               ]
             }')

@@ -56,7 +56,7 @@ jobs:
           # Emit each commit as: SHA|author|subject. Pipe-separated so we can match
           # author+subject jointly with a single fixed-string grep without regex
           # escaping for the [bot] brackets in the author name.
-          ALL=$(git log "HEAD..vip/${SOURCE_BRANCH}" --pretty=format:'%H|%an|%s')
+          ALL=$(git log "HEAD..refs/remotes/vip/${SOURCE_BRANCH}" --pretty=format:'%H|%an|%s')
 
           # Drop the vip-sync artifact-wrapper commits. The filter requires BOTH:
           #   author == github-actions[bot]
@@ -132,7 +132,7 @@ jobs:
           COMMITS: ${{ steps.divergence.outputs.commits }}
         run: |
           BRANCH="vip-hotfix/$(date +'%Y-%m-%d')"
-          git checkout -b "$BRANCH" "vip/$SOURCE_BRANCH"
+          git checkout -b "$BRANCH" "refs/remotes/vip/$SOURCE_BRANCH"
           git push origin "$BRANCH"
           BODY=$(cat <<EOF
           ## VIP Hotfix Reverse Sync
@@ -218,7 +218,7 @@ jobs:
           TARGET_BRANCH: ${{ inputs.target_branch }}
           COMMITS: ${{ steps.divergence.outputs.commits }}
         run: |
-          git push origin "vip/$SOURCE_BRANCH:refs/heads/$PR_BRANCH" --force-with-lease
+          git push origin "refs/remotes/vip/$SOURCE_BRANCH:refs/heads/$PR_BRANCH" --force-with-lease
           BODY=$(cat <<EOF
           VIP has new commits not yet in \`$TARGET_BRANCH\`. This branch has been updated to include them:
 
