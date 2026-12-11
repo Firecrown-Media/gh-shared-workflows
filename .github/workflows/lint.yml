@@ -1,7 +1,7 @@
 name: Lint workflows
 
 # Every reusable workflow here runs on all VIP sites through @main, so each PR gets
-# actionlint, with shellcheck on every run: script, before it can merge. Findings at
+# actionlint, with shellcheck on every run: script. Findings at
 # shellcheck severity "warning" and above fail; info and style notes don't.
 
 on:
@@ -25,5 +25,7 @@ jobs:
 
       - name: Lint every workflow
         run: |
-          docker run --rm -v "$PWD:/repo" --workdir /repo -e SHELLCHECK_OPTS=--severity=warning \
-            rhysd/actionlint:1.7.12 -color .github/workflows/*.yml
+          # Pinned by digest: Docker Hub tags can move. Read-only mount. No file arguments,
+          # so actionlint finds every workflow under .github/workflows (.yml and .yaml).
+          docker run --rm -v "$PWD:/repo:ro" --workdir /repo -e SHELLCHECK_OPTS=--severity=warning \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
