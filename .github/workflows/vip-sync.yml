@@ -26,24 +26,53 @@ on:
         required: false
         type: boolean
         default: true
+      ref:
+        description: 'Branch or commit to build and deploy, resolved when the build job starts. Empty (default) deploys the commit that triggered the caller. Sandbox callers pass the branch name, so a queued or re-run deploy ships the current tip, never an older build.'
+        required: false
+        type: string
+        default: ''
+      notify_success:
+        description: 'Post successful syncs to the shared pipelines Slack channel. Sandbox callers set false; failures always post.'
+        required: false
+        type: boolean
+        default: true
 
+# Two jobs so the VIP deploy key never shares a runner with the branch's own code.
+# build: runs composer and npm (package scripts, build scripts, Composer plugins: the
+#   branch's code) with no secrets and a read-only token, and uploads ONLY the
+#   vendor/, build/ and dist/ trees it produced, links resolved.
+# sync: checks out the exact commit build built, refuses commits that track links
+#   under the deploy roots, checks the upload (paths inside artifact trees, no .git,
+#   regular files only), commits it as the wrapper commit, then writes the deploy
+#   key and pushes. Git hooks are off for the whole job and fetches don't recurse
+#   into submodules, so nothing from the branch or the build executes in this job.
+#   One sync at a time per mirror branch.
 jobs:
-  sync:
-    name: Sync to ${{ inputs.target_repo }}@${{ inputs.target_branch }}
+  build:
+    name: Build for ${{ inputs.target_repo }}@${{ inputs.target_branch }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      artifact: ${{ steps.package.outputs.artifact }}
+      digest: ${{ steps.package.outputs.digest }}
+      attempt: ${{ github.run_attempt }}
 
     steps:
       - name: Checkout
         id: checkout
         uses: actions/checkout@v5
         with:
+          # Empty ref checks out the triggering branch at github.sha, as before the split
+          # (Composer records the branch name, not a detached sha, as the root version).
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Configure git identity
-        id: git_identity
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Record the commit being built
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Setup PHP
         id: setup_php
@@ -125,6 +154,150 @@ jobs:
             fi
           done
 
+      - name: Package build output (vendor, build, dist only)
+        id: package
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/vip-build"; mkdir -p "$OUT"
+          # Same tree selection as the wrapper commit has always used.
+          mapfile -t artifact_paths < <(
+            { find plugins themes mu-plugins client-mu-plugins private \
+                -type d \( -name vendor -o -name build -o -name dist \) -prune -print 2>/dev/null || true; } \
+              | grep -v '/node_modules/' || true
+          )
+          printf '%s\n' "${artifact_paths[@]}" | sed '/^$/d' > "$OUT/manifest.txt"
+          if [ -s "$OUT/manifest.txt" ]; then
+            # Links tar can't follow (dangling, looping, or pointing at one of their own
+            # parent directories) would fail tar with no readable error. Name them.
+            badlinks=$(
+              while IFS= read -r t; do
+                find "$t" -xtype l -printf '%p -> %l (dangling or looping)\n' 2>/dev/null || true
+                find "$t" -type l -print0 2>/dev/null | while IFS= read -r -d '' l; do
+                  r=$(readlink -f -- "$l" 2>/dev/null || true)
+                  [ -n "$r" ] || continue
+                  case "$(realpath -s -- "$l")/" in "$r"/*) printf '%s -> %s (points at its own parent)\n' "$l" "$(readlink -- "$l")";; esac
+                done
+              done < "$OUT/manifest.txt"
+            )
+            if [ -n "$badlinks" ]; then
+              echo "::error::The build output has links that can't be copied:"
+              printf '%s\n' "$badlinks" | head -20
+              exit 1
+            fi
+            # --dereference/--hard-dereference: links become regular files, so the sync
+            # job never has to unpack a link (vendor/bin symlinks become copies).
+            # --verbatim-files-from --no-unquote: take manifest names literally.
+            tar --create --dereference --hard-dereference --no-unquote --verbatim-files-from \
+              --file "$OUT/build.tar" --files-from "$OUT/manifest.txt"
+          else
+            tar --create --file "$OUT/build.tar" --files-from /dev/null
+          fi
+          echo "$(wc -l < "$OUT/manifest.txt") artifact trees, $(du -h "$OUT/build.tar" | cut -f1)"
+          SAFE_BRANCH=$(printf '%s' "$TARGET_BRANCH" | tr -c 'A-Za-z0-9._-' '-')
+          # Unique per call: two vip-sync calls in one run must never share an artifact name.
+          echo "artifact=vip-build-${SAFE_BRANCH}-${GITHUB_RUN_ATTEMPT}-$(openssl rand -hex 6)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum "$OUT/build.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/vip-build/build.tar
+            ${{ runner.temp }}/vip-build/manifest.txt
+          # 7 days, so "Re-run failed jobs" still finds the build within a week.
+          retention-days: 7
+          if-no-files-found: error
+
+  sync:
+    name: Sync to ${{ inputs.target_repo }}@${{ inputs.target_branch }}
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    # One sync at a time per mirror branch, for every caller. Never cancel a running push.
+    concurrency:
+      group: vip-sync-${{ inputs.target_repo }}-${{ inputs.target_branch }}
+      cancel-in-progress: false
+    env:
+      # Git hooks off for every git command in this job.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+
+    steps:
+      # Named for the Slack failure post: a failed build reports "failed at Build deploy artifacts".
+      - name: Build deploy artifacts (see the Build job)
+        id: build_result
+        if: needs.build.result != 'success'
+        run: |
+          echo "::error::The build job did not succeed, so nothing was pushed. See the Build job's log."
+          exit 1
+
+      - name: Checkout the commit that was built
+        id: checkout_built
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure git identity
+        id: git_identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Download build output
+        id: download
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/vip-build
+
+      - name: Check and unpack build output
+        id: unpack
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # The download must be the exact archive this run's build produced.
+          if [ "$(sha256sum "$RUNNER_TEMP/vip-build/build.tar" | cut -d' ' -f1)" != "$DIGEST" ]; then
+            echo "::error::The downloaded build output doesn't match this run's build. Re-run all jobs."
+            exit 1
+          fi
+          # The commit must not track links under the deploy roots: unpacking through a
+          # tracked link would write outside the tree being replaced. No site tracks one.
+          links=$(git ls-files -s -- plugins themes mu-plugins client-mu-plugins private | awk '$1 == "120000"')
+          if [ -n "$links" ]; then
+            echo "::error::This commit tracks symlinks under the deploy roots, so build output can't be unpacked safely:"
+            printf '%s\n' "$links" | cut -f2 | head -5 || true
+            exit 1
+          fi
+          D="$RUNNER_TEMP/vip-build"
+          allowed='^(plugins|themes|mu-plugins|client-mu-plugins|private)/([^/]+/)*(vendor|build|dist)(/|$)'
+          check() { # path, source
+            if [[ "$1" == /* || "/$1/" == */../* || "/$1/" == */.git/* ]] || ! [[ "$1" =~ $allowed ]]; then
+              echo "::error::unexpected path in $2: $1"; exit 1
+            fi
+          }
+          while IFS= read -r p; do [ -n "$p" ] && check "$p" manifest; done < "$D/manifest.txt"
+          while IFS= read -r p; do check "$p" "build output"; done < <(tar -tf "$D/build.tar")
+          # tar -tv type column: '-' regular file, 'd' directory. Anything else (links,
+          # devices, FIFOs) is refused.
+          # (Captured, not grep -q: under pipefail an early grep exit SIGPIPEs tar and
+          # the failed pipeline would read as "nothing found".)
+          bad=$(tar -tvf "$D/build.tar" | grep -v '^[-d]' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::build output contains links or special files:"; printf '%s\n' "$bad" | head -5; exit 1
+          fi
+          # Replace each tree with the build's copy, so files the build removed go too
+          # (what git add -f of the build tree staged before the split).
+          while IFS= read -r p; do [ -n "$p" ] && rm -rf -- "$p"; done < "$D/manifest.txt"
+          tar --extract --file "$D/build.tar" --no-same-owner --no-same-permissions
+          echo "unpacked $(tar -tf "$D/build.tar" | wc -l) entries"
+
       - name: Stage built artifacts into deploy commit
         id: stage_artifacts
         run: |
@@ -176,9 +349,9 @@ jobs:
       - name: Fetch VIP branch
         id: vip_fetch
         env:
-          GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
+          GIT_SSH_COMMAND: ssh -F /dev/null -o IdentitiesOnly=yes -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
-        run: git fetch vip "$TARGET_BRANCH"
+        run: git fetch --no-recurse-submodules vip "$TARGET_BRANCH"
 
       - name: Check for VIP divergence
         id: divergence_check
@@ -217,10 +390,42 @@ jobs:
             exit 1
           fi
 
+      # Stage and production deploy exactly the commit that triggered the caller.
+      # A ref deploy (sandbox) deploys the branch tip; if the tip moved after this build:
+      #  - same run attempt: a newer push has its own run, so skip quietly;
+      #  - earlier attempt ("Re-run failed jobs" reuses the old build): refuse, so an
+      #    older build never lands over a newer one.
+      - name: Check the build is current
+        id: stale
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+          BUILT_ATTEMPT: ${{ needs.build.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REF" ]; then
+            if [ "$BUILT_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Built ${BUILT_SHA:0:7}, but this run deploys ${GITHUB_SHA:0:7}."
+              exit 1
+            fi
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          TIP=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${REF}" --jq .object.sha)
+          if [ "$TIP" = "$BUILT_SHA" ]; then echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$BUILT_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::notice::${REF} moved from ${BUILT_SHA:0:7} to ${TIP:0:7} during this run; the newer push deploys it. Skipping this push."
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "::error::${REF} moved from ${BUILT_SHA:0:7} to ${TIP:0:7} since this build (attempt ${BUILT_ATTEMPT}). Re-run all jobs to deploy the current tip."
+          exit 1
+
       - name: Push to VIP
         id: vip_push
+        if: steps.stale.outputs.skip != 'true'
         env:
-          GIT_SSH_COMMAND: ssh -i ~/.ssh/deploy_key
+          GIT_SSH_COMMAND: ssh -F /dev/null -o IdentitiesOnly=yes -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
         run: git push vip "HEAD:refs/heads/${TARGET_BRANCH}" --force
 
@@ -228,27 +433,30 @@ jobs:
         id: failing_step
         if: failure() && steps.divergence_check.outcome != 'failure'
         env:
-          S_CHECKOUT: ${{ steps.checkout.outcome }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          S_CHECKOUT: ${{ steps.checkout_built.outcome }}
           S_GIT_IDENTITY: ${{ steps.git_identity.outcome }}
-          S_SETUP_PHP: ${{ steps.setup_php.outcome }}
-          S_SETUP_NODE: ${{ steps.setup_node.outcome }}
-          S_BUILD: ${{ steps.build_artifacts.outcome }}
+          S_DOWNLOAD: ${{ steps.download.outcome }}
+          S_UNPACK: ${{ steps.unpack.outcome }}
           S_STAGE: ${{ steps.stage_artifacts.outcome }}
           S_SSH_KEY: ${{ steps.ssh_key.outcome }}
           S_VIP_REMOTE: ${{ steps.vip_remote.outcome }}
           S_VIP_FETCH: ${{ steps.vip_fetch.outcome }}
+          S_STALE: ${{ steps.stale.outcome }}
           S_VIP_PUSH: ${{ steps.vip_push.outcome }}
         run: |
-          # Name the first failed step from this job's own step outcomes. No API call:
-          # the caller's token is read-only, and the jobs API answers 403.
+          # Name the first failed step from step outcomes. No API call: the caller's
+          # token is read-only, and the jobs API answers 403.
           NAME=""
+          if [ "$BUILD_RESULT" != "success" ]; then NAME="Build deploy artifacts (see the Build job)"; fi
           for pair in \
-            "S_CHECKOUT|Checkout" "S_GIT_IDENTITY|Configure git identity" "S_SETUP_PHP|Setup PHP" \
-            "S_SETUP_NODE|Setup Node" "S_BUILD|Build deploy artifacts" "S_STAGE|Stage built artifacts" \
-            "S_SSH_KEY|Setup SSH deploy key" "S_VIP_REMOTE|Add VIP remote" "S_VIP_FETCH|Fetch VIP branch" \
+            "S_CHECKOUT|Checkout" "S_GIT_IDENTITY|Configure git identity" "S_DOWNLOAD|Download build output" \
+            "S_UNPACK|Check and unpack build output" "S_STAGE|Stage built artifacts" "S_SSH_KEY|Setup SSH deploy key" \
+            "S_VIP_REMOTE|Add VIP remote" "S_VIP_FETCH|Fetch VIP branch" "S_STALE|Check the build is current" \
             "S_VIP_PUSH|Push to VIP"; do
+            [ -n "$NAME" ] && break
             var="${pair%%|*}"
-            if [ "${!var:-}" = "failure" ]; then NAME="${pair#*|}"; break; fi
+            if [ "${!var:-}" = "failure" ]; then NAME="${pair#*|}"; fi
           done
           echo "name=${NAME:-workflow setup (see the run log)}" >> "$GITHUB_OUTPUT"
 
@@ -259,6 +467,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
           TARGET_REPO: ${{ inputs.target_repo }}
           AHEAD: ${{ steps.divergence_check.outputs.ahead_commits }}
@@ -270,8 +479,10 @@ jobs:
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
             COMMIT_MSG=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1)
           else
-            SHA_SHORT=$(git rev-parse --short HEAD)
-            COMMIT_MSG=$(git log -1 --pretty=%s)
+            # No head_commit (not a push event). Use the built commit; the checkout may
+            # not exist if the build failed.
+            SHA_SHORT="${BUILT_SHA:0:7}"
+            COMMIT_MSG=$(git log -1 --pretty=%s "$BUILT_SHA" 2>/dev/null || true)
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           PR_NUM=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#' || true)
@@ -311,6 +522,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
           FAILING_STEP: ${{ steps.failing_step.outputs.name }}
         run: |
@@ -320,8 +532,10 @@ jobs:
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
             COMMIT_MSG=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1)
           else
-            SHA_SHORT=$(git rev-parse --short HEAD)
-            COMMIT_MSG=$(git log -1 --pretty=%s)
+            # No head_commit (not a push event). Use the built commit; the checkout may
+            # not exist if the build failed.
+            SHA_SHORT="${BUILT_SHA:0:7}"
+            COMMIT_MSG=$(git log -1 --pretty=%s "$BUILT_SHA" 2>/dev/null || true)
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           [ -z "$FAILING_STEP" ] && FAILING_STEP="unknown step"
@@ -352,12 +566,13 @@ jobs:
           curl -fsS -X POST -H 'content-type: application/json' --data "$PAYLOAD" "$SLACK_WEBHOOK_URL"
 
       - name: Notify Slack — sync success
-        if: success() && env.SLACK_WEBHOOK_URL != ''
+        if: success() && inputs.notify_success && steps.stale.outputs.skip != 'true' && env.SLACK_WEBHOOK_URL != ''
         continue-on-error: true
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
           TARGET_BRANCH: ${{ inputs.target_branch }}
           TARGET_REPO: ${{ inputs.target_repo }}
         run: |
@@ -367,8 +582,10 @@ jobs:
             SHA_SHORT="${HEAD_COMMIT_ID:0:7}"
             COMMIT_MSG=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1)
           else
-            SHA_SHORT=$(git rev-parse --short HEAD)
-            COMMIT_MSG=$(git log -1 --pretty=%s)
+            # No head_commit (not a push event). Use the built commit; the checkout may
+            # not exist if the build failed.
+            SHA_SHORT="${BUILT_SHA:0:7}"
+            COMMIT_MSG=$(git log -1 --pretty=%s "$BUILT_SHA" 2>/dev/null || true)
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           if [ "$TARGET_BRANCH" = "production" ]; then

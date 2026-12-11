@@ -182,3 +182,80 @@ jobs:
       DEPLOY_SSH_KEY: ${{ secrets.DO_DEPLOY_SSH_KEY }}
       DO_FIREWALL_TOKEN: ${{ secrets.DO_FIREWALL_TOKEN }}
 ```
+
+---
+
+### `vip-sync.yml` — Deploy a site to its VIP mirror
+
+Every WordPress VIP site deploys through this workflow. The site's caller runs on a push to `stage` or `main` (and `sandbox` where enabled), and this workflow builds the site and force-pushes it to the matching branch of `wpcomvip/<site>-com`. VIP deploys the environment that tracks that branch: `production`, `stage` or `sandbox`.
+
+**Two jobs, so the deploy key never shares a runner with the site's own code:**
+
+| Job | Holds | What it does |
+|---|---|---|
+| `build` | no secrets, read-only token | Checks out the triggering branch at the pushed commit, or `ref` when given, with full history. Runs `composer install` where a `composer.lock` exists, and `npm ci` plus `npm run build` where a `package-lock.json` and a `build` script exist. Packages only the `vendor/`, `build/` and `dist/` trees, with links copied as files; links that can't be copied fail with their names. Uploads them as an artifact kept 7 days. |
+| `sync` | `VIP_DEPLOY_TOKEN` | Runs one at a time per mirror branch, with git hooks off. Checks out the built commit, refuses a commit that tracks symlinks under the deploy roots, and checks the upload: paths inside the artifact trees, no `.git`, regular files only. Replaces each tree and commits the wrapper commit `ci: build deploy artifacts (vendor, build)`. Fetches the mirror (no submodule recursion), runs the divergence check if enabled, confirms the build is still current, force-pushes, and posts to Slack. |
+
+**Inputs:**
+
+| Input | Type | Default | Description |
+|---|---|---|---|
+| `target_repo` | string | required | Mirror repo, e.g. `wpcomvip/anglersjournal-com` |
+| `target_branch` | string | required | Mirror branch: `stage`, `production` or `sandbox` |
+| `php_version` | string | `8.2` | PHP for the Composer build |
+| `node_version` | string | `20` | Node for the npm build |
+| `check_vip_divergence` | boolean | `true` | Refuse to push when the mirror has commits this branch doesn't (VIP-side hotfixes). Sandbox callers set `false`, because rebuilds rewrite sandbox. |
+| `ref` | string | `''` | Branch or commit to build, resolved when the build starts. Empty deploys the commit that triggered the caller, as stage and production do. Sandbox callers pass the branch name, so a queued or re-run deploy ships the current tip. |
+| `notify_success` | boolean | `true` | Post successful deploys to the shared pipelines channel. Sandbox callers set `false`. Failures always post. |
+
+**Secrets** (the caller passes `secrets: inherit`): `VIP_DEPLOY_TOKEN`, the SSH key with write access to the mirror; and optionally `SLACK_VIP_PIPELINES_WEBHOOK` for the Slack posts.
+
+**Slack posts:**
+- success (unless `notify_success: false`);
+- "sync failed at <step>", naming the first failed step;
+- "sync blocked" when the mirror has VIP-only commits.
+
+**Example callers** (site repo, `.github/workflows/deploy.yml`):
+
+```yaml
+on:
+  push:
+    branches: [stage, main, sandbox]
+
+jobs:
+  sync-stage:
+    if: github.repository_owner == 'Firecrown-Media' && github.ref_name == 'stage' && vars.ENABLE_VIP_SYNC_STAGE != 'false'
+    uses: Firecrown-Media/gh-shared-workflows/.github/workflows/vip-sync.yml@main
+    with:
+      target_repo: wpcomvip/<site>-com
+      target_branch: stage
+    secrets: inherit
+
+  sync-sandbox:
+    if: github.repository_owner == 'Firecrown-Media' && github.ref_name == 'sandbox' && vars.ENABLE_VIP_SYNC_SANDBOX == 'true'
+    concurrency:
+      group: vip-sync-sandbox-${{ github.repository }}
+      cancel-in-progress: false
+    uses: Firecrown-Media/gh-shared-workflows/.github/workflows/vip-sync.yml@main
+    with:
+      target_repo: wpcomvip/<site>-com
+      target_branch: sandbox
+      ref: sandbox
+      check_vip_divergence: false
+      notify_success: false
+    secrets: inherit
+```
+
+Production adds a `production-gate` job (`environment: production`) before its sync job; see any site's `deploy.yml`.
+
+**Things to know:**
+- **The wrapper commit message is a contract.** `vip-reverse-sync.yml` filters on `ci: build deploy artifacts`, so change both together.
+- **Stale builds:** if a sandbox deploy finds the branch moved during the same run, it skips quietly, because the newer push deploys it. "Re-run failed jobs" on an older build is refused for `ref` deploys; use "Re-run all jobs".
+- **Re-runs use the old workflow:** "Re-run failed jobs" reuses the workflow version and the build from the first attempt, so a revert on `main` doesn't apply to it.
+- **Size and speed:** the artifact is about 23-71 MB raw (11-22 MB compressed) on most sites, and each deploy takes about 20 s longer than the single-job version did.
+
+**Testing a change before it merges:** every site calls `@main`, so merging is the test unless the change runs first.
+1. On a throwaway branch of a site with no editor (anglersjournal), add a push-triggered caller pinned to your branch (`vip-sync.yml@<your-branch>`) with `target_branch: sandbox` and `check_vip_divergence: false`.
+2. Push it once through `@main` and once through your branch.
+3. Compare the two wrapper commits' trees on the mirror (`gh api repos/wpcomvip/<site>-com/commits/<sha> --jq .commit.tree.sha`). They should match.
+4. Delete the branch afterwards.
