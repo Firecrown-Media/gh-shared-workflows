@@ -27,7 +27,7 @@ on:
         type: boolean
         default: true
       ref:
-        description: 'Branch or commit to build and deploy, resolved when the build job starts. Empty (default) deploys the commit that triggered the caller. Sandbox callers pass the branch name, so a queued or re-run deploy ships the current tip, never an older build.'
+        description: 'Branch or commit to build and deploy, resolved when the build job starts. Empty (default) deploys the commit that triggered the caller. Sandbox callers pass the branch name, so a queued deploy ships the current tip. After a failure use Re-run all jobs: Re-run failed jobs reuses the old build and is refused if the branch has moved.'
         required: false
         type: string
         default: ''
@@ -178,6 +178,7 @@ jobs:
                   r=$(readlink -f -- "$l" 2>/dev/null || true)
                   [ -n "$r" ] || continue
                   case "$(realpath -s -- "$l")/" in "$r"/*) printf '%s -> %s (points at its own parent)\n' "$l" "$(readlink -- "$l")";; esac
+                  case "$r/" in "$GITHUB_WORKSPACE"/*) ;; *) printf '%s -> %s (points outside the repository)\n' "$l" "$(readlink -- "$l")";; esac
                 done
               done < "$OUT/manifest.txt"
             )
@@ -189,8 +190,12 @@ jobs:
             # --dereference/--hard-dereference: links become regular files, so the sync
             # job never has to unpack a link (vendor/bin symlinks become copies).
             # --verbatim-files-from --no-unquote: take manifest names literally.
-            tar --create --dereference --hard-dereference --no-unquote --verbatim-files-from \
-              --file "$OUT/build.tar" --files-from "$OUT/manifest.txt"
+            if ! tar --create --dereference --hard-dereference --no-unquote --verbatim-files-from \
+              --file "$OUT/build.tar" --files-from "$OUT/manifest.txt"; then
+              echo "::error::tar couldn't copy the build output. Links in the build trees:"
+              while IFS= read -r t; do find "$t" -type l -printf '%p -> %l\n' 2>/dev/null || true; done < "$OUT/manifest.txt" | sed -n '1,40p'
+              exit 1
+            fi
           else
             tar --create --file "$OUT/build.tar" --files-from /dev/null
           fi
@@ -269,7 +274,7 @@ jobs:
           fi
           # The commit must not track links under the deploy roots: unpacking through a
           # tracked link would write outside the tree being replaced. No site tracks one.
-          links=$(git ls-files -s -- plugins themes mu-plugins client-mu-plugins private | awk '$1 == "120000"')
+          links=$(git ls-tree -r HEAD -- plugins themes mu-plugins client-mu-plugins private | awk '$1 == "120000"')
           if [ -n "$links" ]; then
             echo "::error::This commit tracks symlinks under the deploy roots, so build output can't be unpacked safely:"
             printf '%s\n' "$links" | cut -f2 | head -5 || true
@@ -277,6 +282,8 @@ jobs:
           fi
           D="$RUNNER_TEMP/vip-build"
           allowed='^(plugins|themes|mu-plugins|client-mu-plugins|private)/([^/]+/)*(vendor|build|dist)(/|$)'
+          # The .git test also keeps checkout's post-job step inert: it would otherwise run
+          # git commands inside any repository the build output planted.
           check() { # path, source
             if [[ "$1" == /* || "/$1/" == */../* || "/$1/" == */.git/* ]] || ! [[ "$1" =~ $allowed ]]; then
               echo "::error::unexpected path in $2: $1"; exit 1
@@ -300,8 +307,17 @@ jobs:
 
       - name: Stage built artifacts into deploy commit
         id: stage_artifacts
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
           set -euo pipefail
+          # Sandbox carries unreviewed work, and the VIP mirror runs the workflow files in
+          # the commit it receives. Sandbox deploys leave .github out of the wrapper commit.
+          if [ "$TARGET_BRANCH" = "sandbox" ] && [ -e .github ]; then
+            git rm -r -q --cached --ignore-unmatch -- .github
+            rm -rf -- .github
+            echo "Sandbox deploy: .github left out of the deploy commit."
+          fi
           # Force-add the artifact paths that source-side .gitignore may exclude.
           mapfile -t artifact_paths < <(
             { find plugins themes mu-plugins client-mu-plugins private \
@@ -309,7 +325,7 @@ jobs:
               | grep -v '/node_modules/' || true
           )
           if [ "${#artifact_paths[@]}" -gt 0 ] && [ -n "${artifact_paths[0]:-}" ]; then
-            git add -f -- "${artifact_paths[@]}" || true
+            git add -f -- "${artifact_paths[@]}"
           fi
           if ! git diff --cached --quiet; then
             # NOTE: this commit message ("ci: build deploy artifacts ...") is part
@@ -351,7 +367,10 @@ jobs:
         env:
           GIT_SSH_COMMAND: ssh -F /dev/null -o IdentitiesOnly=yes -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
-        run: git fetch --no-recurse-submodules vip "$TARGET_BRANCH"
+        run: |
+          set -euo pipefail
+          git fetch --no-recurse-submodules vip "+refs/heads/${TARGET_BRANCH}:refs/remotes/vip/${TARGET_BRANCH}"
+          git rev-parse --verify --quiet "refs/remotes/vip/${TARGET_BRANCH}^{commit}" > /dev/null
 
       - name: Check for VIP divergence
         id: divergence_check
@@ -378,7 +397,7 @@ jobs:
           if [ -n "$AHEAD" ]; then
             echo "::error::VIP has commits not present in this branch:"
             echo "$AHEAD"
-            echo "::error::Merge the reverse sync PR before pushing to VIP."
+            echo "::error::Bring these VIP-only commits into this repo first (the site's reverse-sync PR, if it has one), then deploy again."
             # Random delimiter: a commit subject equal to a fixed "EOF" would end the
             # value early and let the next lines set other step outputs.
             DELIM="ahead_$(openssl rand -hex 16)"
@@ -411,8 +430,12 @@ jobs:
             fi
             echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            if [ "$BUILT_SHA" != "$REF" ]; then echo "::error::Built ${BUILT_SHA:0:7}, but ref asks for ${REF:0:7}."; exit 1; fi
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           TIP=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${REF}" --jq .object.sha)
+          if [ -z "$TIP" ]; then echo "::error::Couldn't read the tip of ${REF}. Nothing was pushed."; exit 1; fi
           if [ "$TIP" = "$BUILT_SHA" ]; then echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$BUILT_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" ]; then
             echo "::notice::${REF} moved from ${BUILT_SHA:0:7} to ${TIP:0:7} during this run; the newer push deploys it. Skipping this push."
@@ -428,6 +451,10 @@ jobs:
           GIT_SSH_COMMAND: ssh -F /dev/null -o IdentitiesOnly=yes -i ~/.ssh/deploy_key
           TARGET_BRANCH: ${{ inputs.target_branch }}
         run: git push vip "HEAD:refs/heads/${TARGET_BRANCH}" --force
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
 
       - name: Identify the failing step (for Slack message)
         id: failing_step
@@ -458,13 +485,14 @@ jobs:
             var="${pair%%|*}"
             if [ "${!var:-}" = "failure" ]; then NAME="${pair#*|}"; fi
           done
-          echo "name=${NAME:-workflow setup (see the run log)}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME:-an unnamed step (see the run log)}" >> "$GITHUB_OUTPUT"
 
       - name: Notify Slack — divergence failure
         if: failure() && steps.divergence_check.outcome == 'failure' && env.SLACK_WEBHOOK_URL != ''
         continue-on-error: true
         env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
+          # Sandbox failures go to their own channel when SLACK_VIP_SANDBOX_WEBHOOK is set.
+          SLACK_WEBHOOK_URL: ${{ inputs.target_branch == 'sandbox' && secrets.SLACK_VIP_SANDBOX_WEBHOOK || secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
           BUILT_SHA: ${{ needs.build.outputs.sha }}
@@ -519,7 +547,8 @@ jobs:
         if: failure() && steps.divergence_check.outcome != 'failure' && env.SLACK_WEBHOOK_URL != ''
         continue-on-error: true
         env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
+          # Sandbox failures go to their own channel when SLACK_VIP_SANDBOX_WEBHOOK is set.
+          SLACK_WEBHOOK_URL: ${{ inputs.target_branch == 'sandbox' && secrets.SLACK_VIP_SANDBOX_WEBHOOK || secrets.SLACK_VIP_PIPELINES_WEBHOOK }}
           HEAD_COMMIT_ID: ${{ github.event.head_commit.id }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
           BUILT_SHA: ${{ needs.build.outputs.sha }}
@@ -538,7 +567,7 @@ jobs:
             COMMIT_MSG=$(git log -1 --pretty=%s "$BUILT_SHA" 2>/dev/null || true)
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          [ -z "$FAILING_STEP" ] && FAILING_STEP="unknown step"
+          [ -z "$FAILING_STEP" ] && FAILING_STEP="an unnamed step (see the run log)"
           PR_NUM=$(printf '%s' "$HEAD_COMMIT_MSG" | head -1 | grep -oE '#[0-9]+' | head -1 | tr -d '#' || true)
           PR_LINE=""
           if [ -n "$PR_NUM" ]; then

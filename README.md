@@ -205,10 +205,10 @@ Every WordPress VIP site deploys through this workflow. The site's caller runs o
 | `php_version` | string | `8.2` | PHP for the Composer build |
 | `node_version` | string | `20` | Node for the npm build |
 | `check_vip_divergence` | boolean | `true` | Refuse to push when the mirror has commits this branch doesn't (VIP-side hotfixes). Sandbox callers set `false`, because rebuilds rewrite sandbox. |
-| `ref` | string | `''` | Branch or commit to build, resolved when the build starts. Empty deploys the commit that triggered the caller, as stage and production do. Sandbox callers pass the branch name, so a queued or re-run deploy ships the current tip. |
+| `ref` | string | `''` | Branch or commit to build, resolved when the build starts. Empty deploys the commit that triggered the caller, as stage and production do. Sandbox callers pass the branch name, so a queued deploy ships the current tip. After a failure, use "Re-run all jobs". |
 | `notify_success` | boolean | `true` | Post successful deploys to the shared pipelines channel. Sandbox callers set `false`. Failures always post. |
 
-**Secrets** (the caller passes `secrets: inherit`): `VIP_DEPLOY_TOKEN`, the SSH key with write access to the mirror; and optionally `SLACK_VIP_PIPELINES_WEBHOOK` for the Slack posts.
+**Secrets** (the caller passes `secrets: inherit`): `VIP_DEPLOY_TOKEN`, the SSH key with write access to the mirror; optionally `SLACK_VIP_PIPELINES_WEBHOOK` for the Slack posts; and optionally `SLACK_VIP_SANDBOX_WEBHOOK`, which takes sandbox failure posts instead of the shared channel when it's set.
 
 **Slack posts:**
 - success (unless `notify_success: false`);
@@ -249,6 +249,8 @@ jobs:
 Production adds a `production-gate` job (`environment: production`) before its sync job; see any site's `deploy.yml`.
 
 **Things to know:**
+- **Sandbox deploys leave `.github/` out of the wrapper commit.** The mirror runs the workflow files in the commit it receives, and sandbox carries unreviewed work.
+- **Concurrency:** vip-sync runs one sync at a time per mirror branch. Give each caller job its own group too (`cancel-in-progress: false`): one per branch for `sync-stage` and `sync-production`, so the queue follows push order, and its own group for a sandbox caller.
 - **The wrapper commit message is a contract.** `vip-reverse-sync.yml` filters on `ci: build deploy artifacts`, so change both together.
 - **Stale builds:** if a sandbox deploy finds the branch moved during the same run, it skips quietly, because the newer push deploys it. "Re-run failed jobs" on an older build is refused for `ref` deploys; use "Re-run all jobs".
 - **Re-runs use the old workflow:** "Re-run failed jobs" reuses the workflow version and the build from the first attempt, so a revert on `main` doesn't apply to it.
