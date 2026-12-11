@@ -2,6 +2,8 @@
 
 Reusable GitHub Actions workflows shared across Firecrown Terraform repositories.
 
+**CI:** every pull request runs `lint.yml`: actionlint over every workflow, with shellcheck on each `run:` script. Findings at shellcheck severity `warning` and above fail the check.
+
 ## Available Workflows
 
 ### `terraform-ci.yml` — Terraform CI checks
