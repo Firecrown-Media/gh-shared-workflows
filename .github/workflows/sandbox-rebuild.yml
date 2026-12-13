@@ -1,0 +1,872 @@
+name: Sandbox rebuild
+
+# Rebuilds a site's sandbox branch from develop (sandbox environment plan, "The
+# sandbox rebuild").
+#
+# What a rebuild does
+#   It throws sandbox away, recreates it from develop, and merges back the exact
+#   version of each branch that someone last put on sandbox, in the order the
+#   branches were first added. The record is GitHub's list of PRs merged into
+#   sandbox, never sandbox's own history, because every rebuild rewrites that
+#   history. A branch's entry is its most recently merged sandbox PR, and the
+#   version is that PR's head commit. PRs from forks are ignored.
+#
+#   An entry is dropped, with the reason in the job summary, when:
+#     - it has landed: develop or the head of any merged PR into develop contains
+#       it (sandbox-guards.yml's rule, so squash merges count), or the default
+#       branch contains it and the default branch's changes go onto sandbox;
+#     - its branch is gone, or no longer contains that version (deleted and
+#       recreated, rewound or amended);
+#     - its latest sandbox PR carries the off label (sandbox:off). A label on an
+#       older PR doesn't count once a newer PR put the branch back.
+#   An entry is left out, and stays a record, when its version breaks one of
+#   sandbox-guards.yml's rules (it contains a merge made on sandbox, or changes
+#   .github/ since it left develop), so a version that got onto sandbox past the
+#   guards doesn't come back at every rebuild. An entry that conflicts is left
+#   out too, and the PR that put it on sandbox gets one comment saying what it
+#   conflicts with: develop, another branch on sandbox, or the default branch's
+#   changes.
+#
+#   If the default branch has content develop lacks (a hotfix not yet merged
+#   back), it is merged first and the run warns. Every merge is a merge commit,
+#   even where a fast-forward was possible, and its message ends with a
+#   paragraph holding only the trailer "Sandbox-Merge: <branch> <sha>", which
+#   sandbox-guards.yml's leak check reads. The job checks that every merge it
+#   made carries its trailer before it pushes.
+#
+# How it stays safe
+#   - It runs git, gh and jq only (and ssh, ssh-keygen for the key), in a bare
+#     repository: no work tree, no checkout, no hooks (core.hooksPath=/dev/null),
+#     no submodules, and attributes read from the empty tree, so no branch's
+#     .gitattributes can pick a merge driver. git merge-tree computes the merges,
+#     so nothing from any branch executes.
+#   - Branches are fetched by full ref into refs/rebuild/*, and each must still
+#     exist, at the commit fetched, when the branches are listed again, or the
+#     job starts over: a fetch by name falls back to a similarly named ref when
+#     the branch has just gone.
+#   - Reads and the PR comments use the job's GITHUB_TOKEN (contents read,
+#     pull-requests write). The push uses the site's write deploy key, over SSH
+#     to github.com with GitHub's published host keys pinned. It can't use
+#     GITHUB_TOKEN: a push made with GITHUB_TOKEN starts no workflow, so
+#     sandbox's deploy would never run. A push made with a deploy key does.
+#   - The key lives in the site's sandbox-rebuild environment, which only main
+#     and develop may use. A run that may push writes it to a file in
+#     RUNNER_TEMP (mode 600) that only the push's ssh reads. It never reaches a
+#     command line or another command's environment, and an always() step
+#     removes it after the rebuild. The gate job holds no credentials, so events
+#     that don't rebuild never load the key.
+#   - The push carries a lease on sandbox's tip as read before the records. A PR
+#     merged into sandbox mid-rebuild makes the push fail, and the job starts
+#     over from fresh records (3 attempts). A merge already on sandbox that no
+#     record accounts for (GitHub can list a just-merged PR late) makes it wait
+#     and read again. One rebuild runs at a time.
+#   - Branch names reach annotations with % escaped, and comments and the
+#     summary only inside code spans. No commit message or file name is printed
+#     by the job itself; git's push output, which can quote one, is printed with
+#     a prefix on every line, so no line can be read as a workflow command.
+#
+# Triggers (set in the caller; the gate job enforces them):
+#   push to the default branch     always (a release or a hotfix)
+#   push to develop                only when it brings in the default branch
+#   workflow_dispatch              always, from main or develop
+#   pull_request_target            only a labeled or unlabeled event for the off
+#                                  label on a PR into sandbox; PR code is never read
+#   Deleting a branch starts nothing: the branch comes off at the next rebuild.
+on:
+  workflow_call:
+    inputs:
+      develop_branch:
+        description: 'Branch sandbox is rebuilt from'
+        required: false
+        type: string
+        default: 'develop'
+      sandbox_branch:
+        description: 'Branch the sandbox environment deploys'
+        required: false
+        type: string
+        default: 'sandbox'
+      main_branch:
+        description: 'Release branch. Empty (default) uses the repository default branch, else main.'
+        required: false
+        type: string
+        default: ''
+      off_label:
+        description: 'Label that takes a branch off sandbox when it is on the branch''s latest sandbox PR'
+        required: false
+        type: string
+        default: 'sandbox:off'
+      dry_run:
+        description: 'Work out and report the rebuild; push nothing and comment nothing'
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: 'Push even when the rebuilt tree equals sandbox''s, which redeploys sandbox'
+        required: false
+        type: boolean
+        default: false
+      create:
+        description: 'Create the sandbox branch when it does not exist. Otherwise a missing sandbox is reported and the run passes.'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      SANDBOX_REBUILD_DEPLOY_KEY:
+        description: 'Private half of a write deploy key on this repository, stored in its sandbox-rebuild environment. Pass it by name: GitHub reads it from that environment.'
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  gate:
+    name: Decide whether to rebuild
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rebuild: ${{ steps.decide.outputs.rebuild }}
+    env:
+      # Git hooks and submodule recursion off for every git command in this job,
+      # and attributes from the empty tree, never from a branch.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+      GIT_CONFIG_KEY_1: submodule.recurse
+      GIT_CONFIG_VALUE_1: 'false'
+      GIT_ATTR_SOURCE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      # Values from expressions reach the scripts only through env:, never as ${{ }}
+      # inside run:, so no branch name or label can become shell code.
+      - name: Decide whether this event rebuilds sandbox
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          AFTER: ${{ github.event.after }}
+          BEFORE: ${{ github.event.before }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DEVELOP: ${{ inputs.develop_branch }}
+          SANDBOX: ${{ inputs.sandbox_branch }}
+          MAIN: ${{ inputs.main_branch || github.event.repository.default_branch || 'main' }}
+          OFF_LABEL: ${{ inputs.off_label }}
+        run: |
+          set -euo pipefail
+          # The runner turns %25, %0D and %0A in annotation text back into characters.
+          esc() { local s=${1//%/%25}; s=${s//$'\r'/%0D}; printf '%s' "${s//$'\n'/%0A}"; }
+          go() { echo "rebuild=true" >> "$GITHUB_OUTPUT"; echo "Rebuilding $(esc "$SANDBOX"): $1"; exit 0; }
+          skip() { echo "rebuild=false" >> "$GITHUB_OUTPUT"; echo "::notice::No sandbox rebuild: $1"; exit 0; }
+          eD=$(esc "$DEVELOP") eM=$(esc "$MAIN")
+
+          case "$EVENT" in
+            workflow_dispatch)
+              # The sandbox-rebuild environment refuses other refs anyway; say so plainly.
+              if [ "$GITHUB_REF" != "refs/heads/$MAIN" ] && [ "$GITHUB_REF" != "refs/heads/$DEVELOP" ]; then
+                echo "::error::Run the rebuild from $eM (Use workflow from: $eM). Its environment only allows $eM and $eD."
+                exit 1
+              fi
+              go "requested by $GITHUB_ACTOR" ;;
+            pull_request_target)
+              if [ "$PR_BASE" != "$SANDBOX" ]; then skip "a PR into another branch"; fi
+              if [ "$ACTION" != labeled ] && [ "$ACTION" != unlabeled ]; then skip "a PR event that isn't a label change"; fi
+              # The label's name is only compared, never printed.
+              if [ "$LABEL" != "$OFF_LABEL" ]; then skip "a label other than $(esc "$OFF_LABEL") changed"; fi
+              go "$(esc "$OFF_LABEL") $ACTION on #$PR_NUMBER" ;;
+            push) ;;
+            *) skip "the $EVENT event doesn't rebuild sandbox" ;;
+          esac
+
+          if [ "$GITHUB_REF" = "refs/heads/$MAIN" ]; then go "push to $eM"; fi
+          if [ "$GITHUB_REF" != "refs/heads/$DEVELOP" ]; then skip "a push to a branch other than $eM or $eD"; fi
+          zero=0000000000000000000000000000000000000000
+          if ! [[ "$AFTER" =~ ^[0-9a-f]{40}$ ]] || [ "$AFTER" = "$zero" ]; then skip "$eD was deleted"; fi
+
+          # A push to develop rebuilds only when it brings in the default branch (a
+          # hotfix synced back): main's tip is in the new develop tip and wasn't in the
+          # previous one. Commits only, no trees or files (a tree:0 partial fetch).
+          export GIT_DIR="$RUNNER_TEMP/gate.git"
+          git init -q --bare "$GIT_DIR"
+          git config remote.origin.url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          # GITHUB_TOKEN as an HTTP header in this process's environment only, never on
+          # a command line or on disk.
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_2="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_2="AUTHORIZATION: basic $basic"
+          if ! git fetch --no-tags --no-recurse-submodules --quiet --filter=tree:0 origin \
+              "+refs/heads/$MAIN:refs/gate/main" "+refs/heads/$DEVELOP:refs/gate/develop"; then
+            echo "::error::Couldn't fetch $eM and $eD to check whether this push brings in $eM. Failing closed; re-run the job."
+            exit 1
+          fi
+          main=$(git rev-parse --verify --quiet 'refs/gate/main^{commit}')
+          # has_main <commit>: 0 if it contains main's tip, 1 if not, 2 if it can't be read.
+          has_main() {
+            local rc=0
+            git cat-file -e "$1^{commit}" 2>/dev/null \
+              || git fetch --no-tags --no-recurse-submodules --quiet --filter=tree:0 origin "$1" 2>/dev/null \
+              || return 2
+            git merge-base --is-ancestor "$main" "$1" || rc=$?
+            if [ "$rc" -gt 1 ]; then return 2; fi
+            return "$rc"
+          }
+          # A rebuild that changes nothing pushes nothing, so when the answer can't be
+          # read, rebuild rather than risk leaving a hotfix off sandbox.
+          rc=0; has_main "$AFTER" || rc=$?
+          if [ "$rc" = 2 ]; then go "couldn't read $eD's new tip, so rebuilding to be safe"; fi
+          if [ "$rc" = 1 ]; then skip "this push to $eD doesn't bring in $eM"; fi
+          if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || [ "$BEFORE" = "$zero" ]; then go "$eD was created with $eM in it"; fi
+          rc=0; has_main "$BEFORE" || rc=$?
+          if [ "$rc" = 0 ]; then skip "$eM was already in $eD before this push"; fi
+          if [ "$rc" = 2 ]; then go "couldn't read $eD's previous tip, so rebuilding to be safe"; fi
+          go "this push to $eD brings in $eM"
+
+  rebuild:
+    name: Rebuild ${{ inputs.sandbox_branch }}
+    needs: gate
+    if: needs.gate.outputs.rebuild == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Holds the deploy key. Its deployment branch policy (main and develop)
+    # refuses a dispatch from any other branch. deployment: false keeps the
+    # environment's secrets and branch policy without a deployment record per run.
+    environment:
+      name: sandbox-rebuild
+      deployment: false
+    # One rebuild at a time per repository, and never cancel a running one. GitHub
+    # keeps one waiting run per group: a newer one replaces an older one. Each run
+    # reads the records when it starts, so the newer run does the older one's work,
+    # except that an ordinary run can replace a waiting force or create run. Dry
+    # runs wait in a group of their own: they push nothing, so they needn't wait for
+    # a real rebuild, and must never replace one that is waiting.
+    concurrency:
+      group: sandbox-rebuild-${{ github.repository }}${{ inputs.dry_run && '-dry-run' || '' }}
+      cancel-in-progress: false
+    # pull-requests: write is for the conflict comments, which use GITHUB_TOKEN. A
+    # called workflow can't raise what its caller grants, so the caller grants it.
+    # GITHUB_TOKEN can't push: contents stays read.
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      # Git hooks and submodule recursion off for every git command in this job,
+      # and attributes from the empty tree, never from a branch.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.hooksPath
+      GIT_CONFIG_VALUE_0: /dev/null
+      GIT_CONFIG_KEY_1: submodule.recurse
+      GIT_CONFIG_VALUE_1: 'false'
+      GIT_ATTR_SOURCE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+      GIT_TERMINAL_PROMPT: '0'
+      DEVELOP: ${{ inputs.develop_branch }}
+      SANDBOX: ${{ inputs.sandbox_branch }}
+      MAIN: ${{ inputs.main_branch || github.event.repository.default_branch || 'main' }}
+      OFF_LABEL: ${{ inputs.off_label }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      FORCE: ${{ inputs.force }}
+      CREATE: ${{ inputs.create }}
+
+    steps:
+      # Not for a dry run, which pushes nothing. The key reaches this script only
+      # through env:, is unset before any command runs, and is written with printf
+      # (a shell builtin), so it's never on a command line or in another command's
+      # environment. "Remove the deploy key" deletes it after the rebuild, whatever
+      # happened.
+      - name: Install the deploy key
+        id: key
+        if: ${{ !inputs.dry_run }}
+        env:
+          DEPLOY_KEY: ${{ secrets.SANDBOX_REBUILD_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          key=${DEPLOY_KEY//$'\r'/}; unset DEPLOY_KEY
+          if ! [[ "$key" =~ [^[:space:]] ]]; then
+            echo "::error::There's no deploy key. Set the SANDBOX_REBUILD_DEPLOY_KEY secret in this repository's sandbox-rebuild environment, and have the caller pass it by name (see the README)."
+            exit 1
+          fi
+          # Both paths go into GIT_SSH_COMMAND, which a shell parses and in which ssh
+          # expands % and ~, so they may hold only plain characters.
+          D="$RUNNER_TEMP/sandbox-rebuild-ssh"
+          if ! [[ "$D" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::RUNNER_TEMP has characters an ssh command line can't carry safely."
+            exit 1
+          fi
+          umask 077
+          rm -rf "$D"
+          mkdir "$D"
+          # ssh refuses a key without its final newline, or with CRLF line ends.
+          printf '%s\n' "$key" > "$D/key"
+          unset key
+          chmod 600 "$D/key"
+          # GitHub's published SSH host keys, pinned so the push can only go to
+          # github.com: "GitHub's SSH key fingerprints" in GitHub's docs, and
+          # https://api.github.com/meta (ssh_keys). If GitHub replaces them, the push
+          # fails host key verification until this list is updated.
+          printf 'github.com %s\n' \
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
+            'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=' \
+            'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=' \
+            > "$D/known_hosts"
+          # Find a key that can't be used now, not at the push.
+          if ! ssh-keygen -y -P '' -f "$D/key" > "$D/key.pub" 2> "$D/err"; then
+            why="it isn't a whole SSH private key"
+            if grep -q passphrase "$D/err"; then why="it has a passphrase"; fi
+            echo "::error::SANDBOX_REBUILD_DEPLOY_KEY can't be used: $why. Store the whole private half of a key made without a passphrase (see the README)."
+            exit 1
+          fi
+          # The fingerprint that Settings > Deploy keys shows, to match a run to its key.
+          fp=$(ssh-keygen -l -f "$D/key.pub" 2> /dev/null | awk '{ print $2 }') || fp=""
+          if [[ "$fp" =~ ^SHA256:[A-Za-z0-9+/]+$ ]]; then echo "The push will use the deploy key $fp."; fi
+
+      - name: Rebuild sandbox
+        id: rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/sandbox-rebuild"; mkdir -p "$W"
+          # The runner turns %25, %0D and %0A in annotation text back into characters,
+          # so branch names reach ::warning:: and ::error:: only through esc.
+          esc() { local s=${1//%/%25}; s=${s//$'\r'/%0D}; printf '%s' "${s//$'\n'/%0A}"; }
+          fail() { echo "::error::$1"; exit 1; }
+          eD=$(esc "$DEVELOP") eS=$(esc "$SANDBOX") eM=$(esc "$MAIN")
+          # git merge-tree --write-tree needs 2.38, GIT_ATTR_SOURCE 2.40.
+          v=$(git version | awk '{ print $3 }')
+          if [ "$(printf '%s\n' 2.40 "$v" | sort -V | sed -n 1p)" != 2.40 ]; then
+            fail "git $v is too old: the rebuild needs git 2.40 or later."
+          fi
+
+          # A bare repository: objects and refs only, never a work tree.
+          git init -q --bare "$W/repo.git"
+          export GIT_DIR="$W/repo.git"
+          git config remote.origin.url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          # Fetches send GITHUB_TOKEN in an HTTP header from this process's
+          # environment, never on a command line or on disk. Only the push uses the
+          # deploy key, over SSH.
+          b64() { printf 'x-access-token:%s' "$1" | base64 -w0; }
+          echo "::add-mask::$(b64 "$GH_TOKEN")"
+          export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_2="http.$GITHUB_SERVER_URL/.extraheader"
+          GIT_CONFIG_VALUE_2="AUTHORIZATION: basic $(b64 "$GH_TOKEN")"; export GIT_CONFIG_VALUE_2
+
+          # Every site's rebuild commits as "sandbox-rebuild". A deploy key has no
+          # user of its own.
+          export GIT_AUTHOR_NAME=sandbox-rebuild GIT_AUTHOR_EMAIL=sandbox-rebuild@noreply.invalid \
+            GIT_COMMITTER_NAME=sandbox-rebuild GIT_COMMITTER_EMAIL=sandbox-rebuild@noreply.invalid
+
+          # merge <ours> <theirs>: sets TREE. 0 when clean, 1 on a conflict; any other
+          # failure stops the rebuild.
+          merge() {
+            local out rc=0
+            out=$(git merge-tree --write-tree --no-messages "$1" "$2") || rc=$?
+            TREE=${out%%$'\n'*}
+            if [ "$rc" -gt 1 ] || { [ "$rc" = 0 ] && ! [[ "$TREE" =~ ^[0-9a-f]{40,64}$ ]]; }; then
+              fail "git merge-tree failed on ${1:0:7} and ${2:0:7}."
+            fi
+            return "$rc"
+          }
+          # contains <tip> <commit>: 0 when tip contains commit, 1 when it doesn't.
+          contains() {
+            local rc=0
+            git merge-base --is-ancestor "$2" "$1" || rc=$?
+            if [ "$rc" -gt 1 ]; then fail "Couldn't compare ${2:0:7} with ${1:0:7}."; fi
+            return "$rc"
+          }
+          # mk <tree> <first parent> <second parent> <branch> <commit>: a merge commit
+          # whose last paragraph is only the trailer sandbox-guards.yml reads. Sets NEW.
+          mk() {
+            NEW=$(printf 'Rebuild: merge %s into %s\n\nSandbox-Merge: %s %s\n' "$4" "$SANDBOX" "$4" "$5" \
+              | git commit-tree "$1" -p "$2" -p "$3")
+            printf '%s\t%s %s\n' "$NEW" "$4" "$5" >> "$T/made"
+          }
+          # res <result> <detail>: the current entry's result line (RES, below).
+          res() { RES["$num"]=$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$num" "$sha" "$1" "$2" "$login" "$ref"); }
+          # leaks <commit>: 0 when its history beyond develop holds a merge made on
+          # sandbox, by sandbox-guards.yml's three sources (a merge on sandbox's
+          # first-parent chain, a sandbox PR's merge commit, a Sandbox-Merge trailer).
+          leaks() {
+            local t
+            if ! git rev-list "$1" ^refs/rebuild/develop > "$T/range"; then fail "Couldn't read the history of ${1:0:7}."; fi
+            if [ -n "$(LC_ALL=C sort -u "$T/range" | LC_ALL=C comm -12 - "$T/sandbox-merges")" ]; then return 0; fi
+            if ! t=$(git log --format='%(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' "$1" ^refs/rebuild/develop); then
+              fail "Couldn't read the history of ${1:0:7}."
+            fi
+            [[ "$t" =~ [^[:space:]] ]]
+          }
+          # github_tree <commit>: the id of its .github tree, empty when there is none.
+          # Equal ids mean no change under .github/, with no diff run.
+          github_tree() { git rev-parse --verify --quiet "$1:.github" || true; }
+          uri() { jq -rn --arg v "$1" '$v | @uri'; }
+
+          attempt=0 retried=""
+          while :; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt 3 ]; then
+              fail "Nothing was pushed after 3 attempts: $eS kept moving, or a fetch kept failing (see the notices above). Run the rebuild again."
+            fi
+            if [ "$attempt" -gt 1 ]; then echo "Attempt $attempt of 3, from fresh records."; fi
+            T="$W/try"; rm -rf "$T"; mkdir -p "$T"
+
+            # 1. Branch heads, read before any record. Sandbox's tip here is the push's
+            #    lease, so a PR merged into sandbox after this point fails the push.
+            #    Names are matched exactly (ls-remote patterns also match ref tails).
+            if ! git ls-remote origin 'refs/heads/*' > "$T/heads"; then fail "Couldn't list the branches. Failing closed; re-run the job."; fi
+            unset HEADS; declare -A HEADS=()
+            while IFS=$'\t' read -r sha ref; do HEADS["$ref"]=$sha; done < "$T/heads"
+            old=${HEADS["refs/heads/$SANDBOX"]:-}
+            if [ -z "${HEADS["refs/heads/$DEVELOP"]:-}" ] || [ -z "${HEADS["refs/heads/$MAIN"]:-}" ]; then
+              fail "$eD or $eM doesn't exist."
+            fi
+            if [ -z "$old" ] && [ "$CREATE" != true ]; then
+              echo "::notice::There's no $eS branch, so there's nothing to rebuild. Run with create to make one."
+              printf 'state=no-sandbox\n' > "$W/outcome"
+              exit 0
+            fi
+            specs=("+refs/heads/$DEVELOP:refs/rebuild/develop" "+refs/heads/$MAIN:refs/rebuild/main")
+            if [ -n "$old" ]; then specs+=("+refs/heads/$SANDBOX:refs/rebuild/sandbox"); fi
+            if ! git fetch --no-tags --no-recurse-submodules --quiet origin "${specs[@]}"; then
+              echo "::notice::Couldn't fetch $eD, $eM and $eS; starting over."; retried+=" fetch"; continue
+            fi
+            if [ -n "$old" ] && [ "$(git rev-parse refs/rebuild/sandbox)" != "$old" ]; then
+              echo "::notice::$eS moved while it was being read; starting over."; retried+=" moved"; continue
+            fi
+            D=$(git rev-parse --verify 'refs/rebuild/develop^{commit}')
+            M=$(git rev-parse --verify 'refs/rebuild/main^{commit}')
+
+            # 2. The records: every merged PR into sandbox. A branch's entry is its latest
+            #    one (by merged_at); the branch's first one sets its order.
+            if ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=$(uri "$SANDBOX")&per_page=100" \
+                --jq '.[] | select(.merged_at != null) | {number, ref: .head.ref, sha: .head.sha, repo: (.head.repo.full_name // ""), merged_at, merge: (.merge_commit_sha // ""), login: .user.login, labels: [.labels[]?.name]} | tojson' \
+                > "$T/records"; then
+              fail "Couldn't read the PRs merged into $eS. Failing closed; re-run the job."
+            fi
+            jq -sr --arg repo "$GITHUB_REPOSITORY" --arg off "$OFF_LABEL" '
+              map(select(.repo == $repo)) | group_by(.ref)
+              | map(sort_by(.merged_at, .number) as $g
+                    | $g[-1] + {first: $g[0].merged_at, firstn: $g[0].number, off: ($g[-1].labels | any(. == $off))})
+              | sort_by(.first, .firstn)[]
+              | [.number, .sha, (if .off then "off" else "on" end), (if (.login // "") == "" then "-" else .login end), .ref]
+              | @tsv' "$T/records" > "$T/entries"
+            #    Merges made on sandbox, as sandbox-guards.yml knows them: the merge
+            #    commit of every merged sandbox PR (forks' included) and every merge on
+            #    sandbox's first-parent chain. A merge on the chain that no record
+            #    accounts for, and that the rebuild didn't make (no trailer), is most
+            #    likely a PR merged just now that GitHub doesn't list yet, and the lease
+            #    can't catch that: wait and read again. If it's still unaccounted for on
+            #    the last attempt (a direct push), go on without it and say so.
+            jq -r '.merge' "$T/records" | { grep -E '^[0-9a-f]{40}$' || true; } | LC_ALL=C sort -u > "$T/recorded-merges"
+            : > "$T/chain"
+            if [ -n "$old" ] && ! git log --merges --first-parent --format='%H %(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' \
+                refs/rebuild/sandbox ^refs/rebuild/develop ^refs/rebuild/main > "$T/chain"; then
+              fail "Couldn't read the history of $eS."
+            fi
+            { awk '{ print $1 }' "$T/chain"; cat "$T/recorded-merges"; } | LC_ALL=C sort -u > "$T/sandbox-merges"
+            awk 'NF == 1 { print $1 }' "$T/chain" | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$T/recorded-merges" > "$T/unrecorded"
+            if [ -s "$T/unrecorded" ] && [ "$attempt" -lt 3 ]; then
+              echo "::notice::$eS has $(wc -l < "$T/unrecorded") merge(s) that no merged PR into $eS accounts for (GitHub may not list a PR merged just now). Waiting, then starting over."
+              retried+=" unlisted"; sleep $((attempt * 5)); continue
+            fi
+            # Landed: the head of every merged PR into develop (covers squash merges).
+            : > "$T/landed"
+            if [ -s "$T/entries" ] && ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=$(uri "$DEVELOP")&per_page=100" \
+                --jq '.[] | select(.merged_at != null) | .number' > "$T/landed"; then
+              fail "Couldn't read the PRs merged into $eD. Failing closed; re-run the job."
+            fi
+
+            # 3. Fetch each entry's version (its PR head), its branch's current tip, and
+            #    the landed PR heads, all into refs/rebuild/*.
+            while IFS=$'\t' read -r num sha _ _ _; do
+              if ! [[ "$num" =~ ^[0-9]+$ ]] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                fail "A record of a PR into $eS is malformed. Failing closed."
+              fi
+            done < "$T/entries"
+            {
+              while IFS=$'\t' read -r num _ _ _ ref; do
+                echo "+refs/pull/$num/head:refs/rebuild/pr/$num"
+                if git check-ref-format "refs/heads/$ref" && [ -n "${HEADS["refs/heads/$ref"]:-}" ]; then
+                  echo "+refs/heads/$ref:refs/rebuild/branch/$num"
+                fi
+              done < "$T/entries"
+              while read -r num; do
+                if [[ "$num" =~ ^[0-9]+$ ]]; then echo "+refs/pull/$num/head:refs/rebuild/landed/$num"; fi
+              done < "$T/landed"
+            } > "$T/refspecs"
+            if [ -s "$T/refspecs" ] && ! git fetch --no-tags --no-recurse-submodules --quiet --stdin origin < "$T/refspecs"; then
+              echo "::notice::Couldn't fetch every PR head and branch (a branch may have been deleted just now); starting over."
+              retried+=" fetch"; continue
+            fi
+            #    A fetch by name takes a similarly named ref (a tag called
+            #    refs/heads/<branch>, say) when the branch itself has just been deleted,
+            #    so list the branches again: each fetched branch must still exist, at the
+            #    commit fetched, or the job starts over.
+            if ! git ls-remote origin 'refs/heads/*' > "$T/heads-now"; then fail "Couldn't list the branches. Failing closed; re-run the job."; fi
+            unset NOW; declare -A NOW=()
+            while IFS=$'\t' read -r sha ref; do NOW["$ref"]=$sha; done < "$T/heads-now"
+            changed=""
+            while IFS=$'\t' read -r num _ _ _ ref; do
+              if [ -n "${HEADS["refs/heads/$ref"]:-}" ] && git check-ref-format "refs/heads/$ref" \
+                  && [ "$(git rev-parse --verify --quiet "refs/rebuild/branch/$num")" != "${NOW["refs/heads/$ref"]:-}" ]; then
+                changed=1
+              fi
+            done < "$T/entries"
+            if [ -n "$changed" ]; then
+              echo "::notice::A branch on $eS changed while it was being read; starting over."; retried+=" branch"; continue
+            fi
+
+            # 4. Drop what shouldn't come back. RES holds each entry's result line:
+            #    number, version, result, detail, author, branch. No field is ever empty
+            #    ("-" instead), because read with IFS=tab merges consecutive tabs.
+            #    The default branch counts as landed only when its changes go onto
+            #    sandbox, that is, when it merges cleanly into develop (step 5).
+            main_ok=false main_tree=""
+            if merge "$D" "$M"; then main_ok=true main_tree=$TREE; fi
+            unset RES; declare -A RES=()
+            order=()
+            : > "$T/keep"
+            while IFS=$'\t' read -r num sha off login ref; do
+              order+=("$num")
+              result=keep detail=-
+              if ! git check-ref-format "refs/heads/$ref"; then
+                result=invalid
+              elif ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+                # Nothing fetched contains it, so it hasn't landed and its branch (if
+                # any) no longer holds it.
+                if [ -n "${HEADS["refs/heads/$ref"]:-}" ]; then result=rewritten; else result=gone; fi
+              else
+                if ! out=$(git rev-list -n 1 "$sha" --not refs/rebuild/develop --glob='refs/rebuild/landed/*'); then
+                  fail "Couldn't read the history of ${sha:0:7}."
+                fi
+                if [ -z "$out" ]; then
+                  result=landed detail=develop
+                elif [ "$main_ok" = true ] && contains refs/rebuild/main "$sha"; then
+                  result=landed detail=main
+                elif [ -z "${HEADS["refs/heads/$ref"]:-}" ]; then
+                  result=gone
+                elif ! contains "refs/rebuild/branch/$num" "$sha"; then
+                  result=rewritten
+                elif [ "$off" = off ]; then
+                  result=off
+                fi
+              fi
+              if [ "$result" = keep ]; then
+                printf '%s\t%s\t%s\t%s\n' "$num" "$sha" "$login" "$ref" >> "$T/keep"
+              else
+                res "$result" "$detail"
+              fi
+            done < "$T/entries"
+
+            # 5. Build: develop's tip, then the default branch if it has content develop
+            #    lacks, then each kept entry in order. Commits only; nothing is checked out.
+            : > "$T/made"
+            tip=$D main_state=none
+            if [ "$main_ok" != true ]; then
+              main_state=conflict
+              echo "::warning::$eM conflicts with $eD, so $eS was rebuilt without the extra changes on $eM. A dev should merge $eM into $eD and resolve the conflict there."
+            elif [ "$main_tree" != "$(git rev-parse "$D^{tree}")" ]; then
+              mk "$main_tree" "$D" "$M" "$MAIN" "$M"; tip=$NEW; main_state=merged
+              echo "::warning::$eM has changes that $eD lacks, so they were merged into $eS first. A dev should merge $eM into $eD."
+            fi
+            base=$tip
+            merged=()
+            while IFS=$'\t' read -r num sha login ref; do
+              rc=0; mb=$(git merge-base "$D" "$sha") || rc=$?
+              if [ "$rc" = 1 ]; then
+                res unrelated -; continue
+              elif [ "$rc" != 0 ]; then
+                fail "Couldn't find where ${sha:0:7} left $eD."
+              fi
+              # sandbox-guards.yml's two rules, applied again, so a version that got onto
+              # sandbox past them (before they were required, or by a bypass) stays off
+              # instead of coming back at every rebuild.
+              if leaks "$sha"; then
+                res leak -
+                echo "::warning::Left out $(esc "$ref") (#$num): its version on $eS contains merges made on $eS."
+                continue
+              fi
+              if [ "$(github_tree "$mb")" != "$(github_tree "$sha")" ]; then
+                res github -
+                echo "::warning::Left out $(esc "$ref") (#$num): its version on $eS changes .github/ since it left $eD."
+                continue
+              fi
+              if merge "$tip" "$sha"; then
+                mk "$TREE" "$tip" "$sha" "$ref" "$sha"; tip=$NEW
+                merged+=("$num:$sha")
+                res merged -
+                continue
+              fi
+              # Left out. Does it conflict with develop alone, or with what went in before
+              # it? Each branch merged before it is tried with it on develop alone, and the
+              # default branch's changes on their own, so only what it conflicts with is
+              # named. If nothing conflicts on its own, it's the combination, so everything
+              # merged before it is named.
+              if ! merge "$D" "$sha"; then
+                detail=develop
+                echo "::warning::Left out $(esc "$ref") (#$num): its version on $eS conflicts with $eD."
+              else
+                with=()
+                if [ "$main_state" = merged ] && ! merge "$base" "$sha"; then with+=(main); fi
+                for e in "${merged[@]}"; do
+                  if merge "$D" "${e#*:}"; then
+                    pair=$(git commit-tree "$TREE" -p "$D" -p "${e#*:}" -m pair)
+                    if ! merge "$pair" "$sha"; then with+=("${e%%:*}"); fi
+                  fi
+                done
+                if [ "${#with[@]}" = 0 ]; then
+                  if [ "$main_state" = merged ]; then with+=(main); fi
+                  for e in "${merged[@]}"; do with+=("${e%%:*}"); done
+                fi
+                detail="other ${with[*]}"
+                if [ "${with[*]}" = main ]; then
+                  echo "::warning::Left out $(esc "$ref") (#$num): its version on $eS conflicts with the changes on $eM that $eD lacks."
+                else
+                  echo "::warning::Left out $(esc "$ref") (#$num): its version on $eS conflicts with another branch on $eS."
+                fi
+              fi
+              res conflict "$detail"
+            done < "$T/keep"
+            for num in "${order[@]}"; do printf '%s\n' "${RES[$num]}"; done > "$T/results"
+
+            # 6. Every merge made here must carry its trailer, parsed the way
+            #    sandbox-guards.yml parses it, and the first-parent chain from develop
+            #    must be exactly those merges.
+            while IFS=$'\t' read -r c want; do
+              got=$(git log -1 --format='%(trailers:key=Sandbox-Merge,valueonly,separator=%x2C)' "$c")
+              if [ "$got" != "$want" ] || [ "$(git rev-list --parents -n 1 "$c" | wc -w)" -ne 3 ]; then
+                fail "The rebuild made ${c:0:7} without a correct Sandbox-Merge trailer. Nothing was pushed."
+              fi
+            done < "$T/made"
+            if [ "$(git rev-list --first-parent "$tip" "^$D" | wc -l)" -ne "$(wc -l < "$T/made")" ]; then
+              fail "The rebuilt $eS isn't $eD plus the rebuild's own merges. Nothing was pushed."
+            fi
+
+            # 7. Publish.
+            old_tree=""; if [ -n "$old" ]; then old_tree=$(git rev-parse "$old^{tree}"); fi
+            if [ "$(git rev-parse "$tip^{tree}")" = "$old_tree" ] && [ "$FORCE" != true ]; then state=unchanged
+            elif [ "$tip" = "$old" ]; then state=same-commit
+            elif [ "$DRY_RUN" = true ]; then state=dry-run
+            else
+              # Written by "Install the deploy key".
+              keyfile="$RUNNER_TEMP/sandbox-rebuild-ssh/key" hosts="$RUNNER_TEMP/sandbox-rebuild-ssh/known_hosts"
+              if [ ! -s "$keyfile" ] || [ ! -s "$hosts" ]; then
+                fail "The deploy key isn't installed, so nothing can be pushed. See the Install the deploy key step."
+              fi
+              # git also matches a push destination against refs/<name>,
+              # refs/tags/<name> and refs/heads/<name>. With one of those present it
+              # refuses the push, or, creating sandbox, aims it at that ref (which the
+              # lease refuses), so name the ref instead.
+              if ! near=$(git ls-remote origin "refs/heads/$SANDBOX"); then fail "Couldn't list the refs named like $eS before pushing."; fi
+              near=$(printf '%s\n' "$near" | r="refs/heads/$SANDBOX" awk -F'\t' 'BEGIN { r = ENVIRON["r"] }
+                $2 == ("refs/" r) || $2 == ("refs/tags/" r) || $2 == ("refs/heads/" r) { printf "%s ", $2 }')
+              if [ -n "$near" ]; then
+                fail "Nothing was pushed: $(esc "${near% }") exists, so git can't tell which ref a push to refs/heads/$eS means. Delete it (git push origin :<that ref>) and run the rebuild again."
+              fi
+              # The lease: sandbox must still be where step 1 read it (absent, when
+              # creating it). Over SSH with the deploy key alone: no ssh config, no
+              # agent, no prompts, and only GitHub's pinned host keys. The push leaves
+              # GITHUB_TOKEN's header out, so it carries no other credential.
+              rc=0
+              GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$hosts -i $keyfile" \
+                GIT_CONFIG_COUNT=2 GIT_CONFIG_VALUE_2='' git push --quiet "--force-with-lease=refs/heads/$SANDBOX:$old" \
+                "git@github.com:$GITHUB_REPOSITORY.git" "$tip:refs/heads/$SANDBOX" 2> "$T/push.err" || rc=$?
+              # git's output can quote the server, and the server a file path, so every
+              # line gets a prefix: none can start a workflow command.
+              tr -d '\r' < "$T/push.err" | sed -n '1,20s/^/  push: /p'
+              if [ "$rc" != 0 ]; then
+                if ! now=$(git ls-remote origin "refs/heads/$SANDBOX"); then fail "The push to $eS failed, and $eS couldn't be read afterwards."; fi
+                now=$(printf '%s\n' "$now" | r="refs/heads/$SANDBOX" awk -F'\t' '$2 == ENVIRON["r"] { print $1 }')
+                if [ "$now" != "$old" ]; then
+                  echo "::notice::$eS moved during the rebuild (a PR merged into it?); starting over from fresh records."
+                  retried+=" moved"; continue
+                fi
+                if grep -q 'Host key verification failed' "$T/push.err"; then
+                  fail "Nothing was pushed: github.com's SSH host key isn't one this workflow pins. If GitHub has replaced its host keys, update the list in sandbox-rebuild.yml from https://api.github.com/meta (ssh_keys)."
+                fi
+                fail "The push to $eS was refused (git's message is above, after push:). Check that the sandbox-rebuild environment's key is a deploy key with write access on this repository, that Deploy keys can bypass $eS's ruleset, and that no push ruleset (such as a rule on .github/ paths) refuses it."
+              fi
+              state=pushed
+            fi
+            break
+          done
+
+          mv "$T/results" "$W/results.tsv"
+          unrecorded=$(paste -sd' ' - < "$T/unrecorded")
+          if [ -n "$unrecorded" ]; then
+            echo "::warning::$eS had merges that no merged PR into $eS accounts for, so the rebuild left them out: $(cut -c1-7 "$T/unrecorded" | paste -sd' ' -). If one is a PR merged just now, run the rebuild again."
+          fi
+          {
+            echo "state=$state"; echo "attempts=$attempt"; echo "old=$old"; echo "new=$tip"
+            echo "develop=$D"; echo "main=$M"; echo "main_state=$main_state"
+            echo "unrecorded=$unrecorded"; echo "retried=${retried# }"
+          } > "$W/outcome"
+          echo "Rebuilt from $eD at ${D:0:7} (attempt $attempt): $state."
+          while IFS=$'\t' read -r num sha result detail _ ref; do
+            if [ "$detail" = - ]; then detail=""; fi
+            printf '  #%s %s %s: %s\n' "$num" "${sha:0:7}" "$ref" "$result${detail:+ ($detail)}"
+          done < "$W/results.tsv"
+
+      # Whatever happened above, the key doesn't outlive the rebuild. A GitHub-hosted
+      # runner is discarded after the job; a self-hosted one isn't.
+      - name: Remove the deploy key
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/sandbox-rebuild-ssh"
+          rm -rf "$D"
+          if [ -e "$D" ]; then echo "::error::Couldn't remove the deploy key from $D."; exit 1; fi
+
+      - name: Tell owners about conflicts
+        if: ${{ success() && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/sandbox-rebuild"
+          : > "$W/comments.tsv"
+          if [ ! -s "$W/results.tsv" ] || ! grep -q $'\tconflict\t' "$W/results.tsv"; then exit 0; fi
+          develop=$(sed -n 's/^develop=//p' "$W/outcome")
+          declare -A REF=()
+          while IFS=$'\t' read -r num _ _ _ _ ref; do REF["$num"]=$ref; done < "$W/results.tsv"
+          failed=0
+          while IFS=$'\t' read -r num sha result detail _ ref; do
+            if [ "$result" != conflict ]; then continue; fi
+            # One notice per version and develop tip: skip it if this job already left
+            # it. GITHUB_TOKEN comments as github-actions[bot]; the marker in anyone
+            # else's comment doesn't count.
+            marker="<!-- sandbox-rebuild:conflict:$sha:$develop -->"
+            if ! gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$num/comments?per_page=100" \
+                --jq '.[] | {login: .user.login, body} | tojson' > "$W/seen"; then
+              echo "::error::Couldn't read the comments on #$num."; failed=1; continue
+            fi
+            if jq -se --arg bot 'github-actions[bot]' --arg m "$marker" \
+                'any(.[]; .login == $bot and ((.body // "") | contains($m)))' "$W/seen" > /dev/null; then
+              printf '%s\talready\n' "$num" >> "$W/comments.tsv"; echo "#$num already has this notice."; continue
+            fi
+            # The branches it conflicts with, as a JSON array (names hold no newlines),
+            # and whether the default branch's changes are among what it conflicts with.
+            others='[]' hasmain=false
+            if [ "$detail" != develop ]; then
+              : > "$W/others"
+              for n in ${detail#other }; do
+                if [ "$n" = main ]; then hasmain=true; else printf '%s\n' "${REF[$n]}" >> "$W/others"; fi
+              done
+              others=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$W/others")
+            fi
+            # Branch names only inside code spans, fenced with more backticks than they
+            # contain, so a name can't mention anyone or add markdown.
+            jq -n --arg ref "$ref" --arg short "${sha:0:7}" --arg dev "$DEVELOP" --arg sb "$SANDBOX" --arg main "$MAIN" \
+                --arg off "$OFF_LABEL" --arg marker "$marker" --arg class "${detail%% *}" --arg hasmain "$hasmain" \
+                --argjson others "$others" '
+              def code: ((([scan("`+")] | map(length) | max) // 0) + 1) as $n | ("`" * $n) as $f
+                | if test("^`|`$") then "\($f) \(.) \($f)" else "\($f)\(.)\($f)" end;
+              def names: map(code) | if length == 1 then .[0] else (.[:-1] | join(", ")) + " and " + .[-1] end;
+              ($others | length) as $n | ($others | names) as $list
+              | "**Sandbox rebuild:** \($ref | code) was left out of \($sb | code) this time. Its version on sandbox (`\($short)`) "
+                + ( if $class == "develop" then
+                      "conflicts with \($dev | code).\n\nTo put it back: merge \($dev | code) into your branch, fix the conflict there, and put the branch on sandbox again."
+                    else
+                      "merges cleanly into \($dev | code) but conflicts with "
+                      + ( [ (if $hasmain == "true" then "changes on \($main | code) that \($dev | code) doesn'\''t have yet" else empty end),
+                            (if $n > 0 then "another branch on sandbox: \($list)" else empty end) ] | join(", and with ") )
+                      + ".\n\n"
+                      + ( if $n > 0 then "Talk to the owner\(if $n > 1 then "s" else "" end) of \($list); you can'\''t fix this by merging \($sb | code). "
+                          else "You can'\''t fix this by merging \($sb | code). " end )
+                      + ( if $hasmain == "true" then
+                            "Once a dev merges \($main | code) into \($dev | code), merge \($dev | code) into your branch, fix the conflict there, and put your branch on sandbox again."
+                            + ( if $n == 1 then " It can still conflict with \($list) while that branch stays on sandbox."
+                                elif $n > 1 then " It can still conflict with those branches while they stay on sandbox."
+                                else "" end )
+                          elif $n == 1 then
+                            "Your branch comes back at the next rebuild once \($list) comes off sandbox. If \($list) lands in \($dev | code) first, merge \($dev | code) into your branch, fix the conflict there, and put your branch on sandbox again."
+                          else
+                            "Your branch comes back at the next rebuild once the conflicting branch comes off sandbox. If it lands in \($dev | code) first, merge \($dev | code) into your branch, fix the conflict there, and put your branch on sandbox again."
+                          end )
+                      + ( if $n > 0 then
+                            "\n\nA branch comes off sandbox when its latest sandbox PR gets the \($off | code) label, which rebuilds sandbox right away, or when it'\''s deleted, which takes effect at the next rebuild: the next release, or a run of Sandbox rebuild from the Actions tab."
+                          else "" end )
+                    end )
+              | {body: "\(.)\n\n\($marker)"}' > "$W/body.json"
+            if ! gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$num/comments" --input "$W/body.json" > /dev/null; then
+              echo "::error::Couldn't comment on #$num."; failed=1; continue
+            fi
+            printf '%s\tposted\n' "$num" >> "$W/comments.tsv"; echo "Told the owner of #$num."
+          done < "$W/results.tsv"
+          exit "$failed"
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/sandbox-rebuild"
+          if [ ! -f "$W/outcome" ]; then
+            printf '### Sandbox rebuild\nThe rebuild stopped before it had a result. See the log.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          touch "$W/results.tsv" "$W/comments.tsv"
+          # Branch names only inside code spans (| escaped in table cells), as in the comments.
+          jq -nr --rawfile outcome "$W/outcome" --rawfile results "$W/results.tsv" --rawfile comments "$W/comments.tsv" \
+              --arg dev "$DEVELOP" --arg sb "$SANDBOX" --arg main "$MAIN" --arg off "$OFF_LABEL" --arg dry "$DRY_RUN" '
+            def code: ((([scan("`+")] | map(length) | max) // 0) + 1) as $n | ("`" * $n) as $f
+              | if test("^`|`$") then "\($f) \(.) \($f)" else "\($f)\(.)\($f)" end;
+            def cell: code | gsub("\\|"; "\\|");
+            def rows: split("\n") | map(select(length > 0) | split("\t"));
+            def sha: if . == null or . == "" then "none" else "`\(.[0:7])`" end;
+            ($outcome | rows | map(.[0] | capture("^(?<k>[^=]*)=(?<v>.*)$") | {(.k): .v}) | add) as $o
+            | ($comments | rows | map({(.[0]): .[1]}) | add // {}) as $told
+            | ($results | rows) as $r
+            | ($r | map({(.[0]): .[5]}) | add // {}) as $refs
+            | [ "### Sandbox rebuild",
+                ( if $o.state == "no-sandbox" then "There is no \($sb | code) branch, so nothing was rebuilt. Run the rebuild with **create** to make one."
+                  elif $o.state == "pushed" and $o.old == "" then "**Created** \($sb | code) at \($o.new | sha), rebuilt from \($dev | code) at \($o.develop | sha)."
+                  elif $o.state == "pushed" then "**Pushed** \($sb | code): \($o.old | sha) → \($o.new | sha), rebuilt from \($dev | code) at \($o.develop | sha)."
+                  elif $o.state == "unchanged" then "**No push:** the rebuilt \($sb | code) has the same files as the current one (rebuilt from \($dev | code) at \($o.develop | sha)). Run with **force** to redeploy anyway."
+                  elif $o.state == "same-commit" then "**No push:** \($sb | code) is already exactly this commit, so a push would start no deploy. Re-run the latest \($sb | code) deploy instead."
+                  elif $o.state == "dry-run" then "**Dry run:** would push \($o.new | sha) to \($sb | code) (now \($o.old | sha)), rebuilt from \($dev | code) at \($o.develop | sha). Nothing was pushed or commented."
+                  else "Result: \($o.state)" end ),
+                ( if ($o.attempts // "1") != "1" then
+                    ([($o.retried // "") | split(" ")[] | select(length > 0)] | unique
+                     | map({"moved": "\($sb | code) moved during the rebuild",
+                            "unlisted": "\($sb | code) had a merge that GitHub didn'\''t list yet",
+                            "branch": "a branch on \($sb | code) changed while it was being read",
+                            "fetch": "a fetch failed"}[.] // .)) as $why
+                    | "It took \($o.attempts) attempts" + (if ($why | length) > 0 then ", because " + ($why | join(" and ")) else "" end) + "."
+                  else empty end ),
+                ( if $o.main_state == "merged" then "> [!WARNING]\n> \($main | code) has changes that \($dev | code) lacks, so they were merged into \($sb | code) first. A dev should merge \($main | code) into \($dev | code)."
+                  elif $o.main_state == "conflict" then "> [!WARNING]\n> \($main | code) conflicts with \($dev | code), so \($sb | code) was rebuilt without the extra changes on \($main | code). A dev should merge \($main | code) into \($dev | code)."
+                  else empty end ),
+                ( if ($o.unrecorded // "") != "" then
+                    "> [!WARNING]\n> \($sb | code) had merges that no merged PR into \($sb | code) accounts for, so this rebuild left them out: "
+                    + ([$o.unrecorded | split(" ")[] | select(length > 0) | "`\(.[0:7])`"] | join(", "))
+                    + ". If one is a PR merged just now, run the rebuild again. A merge pushed to \($sb | code) directly doesn'\''t come back."
+                  else empty end ),
+                ( if $o.state == "no-sandbox" then empty
+                  elif ($r | length) == 0 then "No branches are on \($sb | code)."
+                  else
+                    ( [ "| Branch | PR | Version | Result |", "|---|---|---|---|",
+                        ( $r[] | . as [$num, $sha, $result, $detail, $login, $ref]
+                          | ( if $result == "merged" then "merged"
+                              elif $result == "conflict" then
+                                ( if $detail == "develop" then "left out: conflicts with \($dev | cell)"
+                                  else "left out: conflicts with " + ([$detail | ltrimstr("other ") | split(" ")[]
+                                    | if . == "main" then "changes on \($main | cell) not in \($dev | cell)" else ($refs[.] // "?" | cell) end] | join(", "))
+                                  end )
+                                + ( {"posted": " (owner told on the PR)", "already": " (owner already told)"}[$told[$num] // ""]
+                                    // (if $dry == "true" then " (dry run: no comment)" else "" end) )
+                              elif $result == "landed" then "dropped: landed in " + (if $detail == "main" then $main else $dev end | cell)
+                              elif $result == "gone" then "dropped: branch deleted"
+                              elif $result == "rewritten" then "dropped: branch no longer has this version"
+                              elif $result == "off" then "dropped: taken off with \($off | cell)"
+                              elif $result == "leak" then "left out: contains merges made on \($sb | cell)"
+                              elif $result == "github" then "left out: changes `.github/` since it left \($dev | cell)"
+                              elif $result == "invalid" then "ignored: not a valid branch name"
+                              elif $result == "unrelated" then "left out: no history in common with \($dev | cell)"
+                              else $result end ) as $text
+                          | "| \($ref | cell) | #\($num)\(if ($login // "-") != "-" then " by \($login)" else "" end) | \($sha | sha) | \($text) |" ) ]
+                      | join("\n") )
+                  end ),
+                ( if any($r[]; .[2] == "leak" or .[2] == "github") then
+                    "A version left out for merges made on \($sb | code) or for changes to `.github/` reached \($sb | code) without passing the sandbox guards. It stays off until a version that passes them is put on \($sb | code)."
+                  else empty end )
+              ] | join("\n\n")' >> "$GITHUB_STEP_SUMMARY"
